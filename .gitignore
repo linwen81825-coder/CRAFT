@@ -1,8 +1,11 @@
 *.pyc
 *.pkl
+*.log
+*.pid
 /results
 /dataset
 logs
 200抽20结果
 outputs
 归档
+*ablation

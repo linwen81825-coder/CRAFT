@@ -104,11 +104,16 @@ DATASETS = {
     "agnews": (4, 120000, 7600),
     "sst2": (2, 67349, 872),
     "sst5": (5, 9645, 2210),
+    "trec6": (6, 5452, 500),
+    "emotion": (6, 16000, 2000),
+    "snips": (7, 13084, 700),
+    "subj": (2, 8000, 2000),
     "obqa": (4, 5457, 500),
     "wic": (2, 5428, 638),
     "boolq": (2, 9427, 3270),
 }
 TEXT_LENGTHS = {"agnews": 128, "sst2": 64, "sst5": 64,
+                "trec6": 64, "emotion": 64, "snips": 64, "subj": 64,
                 "obqa": 128, "wic": 128, "boolq": 256}
 SUPPORTED_PROTOCOLS = {f"{name}_official" for name in DATASETS}
 
@@ -167,7 +172,7 @@ def load_cfg(arg, algorithm_name: str):
     if name not in DATASETS:
         raise ValueError(f"Unknown dataset {name}. Choose from {tuple(DATASETS)}")
     text = name in TEXT_LENGTHS
-    small = name in ("sst2", "sst5")
+    small = name in ("sst2", "sst5", "trec6", "emotion", "snips", "subj")
     paired = name in ("obqa", "wic", "boolq")
     model = "switch_transformer" if text else "switch_vit"
     optimizer = str(overrides.get("optimizer", "adamw" if text else "sgd")).lower()
@@ -918,6 +923,10 @@ _SST = "https://raw.githubusercontent.com/harvardnlp/sent-conv-torch/master/data
 _GLUE_SST2 = "https://huggingface.co/datasets/nyu-mll/glue/resolve/main/sst2/"
 _OPENBOOK = "https://huggingface.co/datasets/allenai/openbookqa/resolve/main/"
 _SUPERGLUE = "https://huggingface.co/datasets/aps/super_glue/resolve/main/"
+_TREC6 = "https://huggingface.co/datasets/SetFit/TREC-QC/resolve/main/"
+_EMOTION = "https://huggingface.co/datasets/dair-ai/emotion/resolve/main/"
+_SNIPS = "https://huggingface.co/datasets/lweime/snips/resolve/main/"
+_SUBJ = "https://huggingface.co/datasets/SetFit/subj/resolve/main/"
 _TEXT_FILES = {
     "boolq/train-00000-of-00001.parquet": (_SUPERGLUE, "41e2ce07ac0d3bcd411bd4b6326bab2cff5fa67bacdbbcea74bb9e001ec635d3"),
     "boolq/validation-00000-of-00001.parquet": (_SUPERGLUE, "f46438b8cce048184552a2bfcdb8252eadb3a2602f0c22334caccd9b6ea547d6"),
@@ -935,6 +944,14 @@ _TEXT_FILES = {
     "stsa.fine.train": (_SST, "9b52b5f686ed438d4d0274c385369251b3d579b578fddd340ba8a9bae2ca4bee"),
     "stsa.fine.dev": (_SST, "b2f76c62b960f9fda5c6d751edb125abab4f878eb94a8754239b7f4af647f4c3"),
     "stsa.fine.test": (_SST, "0e2ebb450c231f7b3d67fc932066e7bb26ae7bad8c88488f45ed44ef02eb3c73"),
+    "trec6/train-00000-of-00001.parquet": (_TREC6, "6f460ed73e7b1406ffe77e3c003979854e8d36cab65ee70af8e0735bc15b15bf"),
+    "trec6/test-00000-of-00001.parquet": (_TREC6, "a58df94b4ed5a29ebf06a4a7728e5c2e92ba6368e64fd555810b88cd1e145d3a"),
+    "emotion/train-00000-of-00001.parquet": (_EMOTION, "10817f0f2ea42358bc62f69a09dfb8bd71701727df6d5a387bea742f3ea06417"),
+    "emotion/test-00000-of-00001.parquet": (_EMOTION, "6f8407fa1ca9c310f55781f082ed73812f6551e8dda2c61973123a121869245b"),
+    "snips/train-00000-of-00001.parquet": (_SNIPS, "60bfccc09c1c260c6d00e7c990ce41a25f3a57c55ab26ba05841c5ffa6777e70"),
+    "snips/test-00000-of-00001.parquet": (_SNIPS, "3605cd964e4fcb99629d2666ca2fb64efb79e4f57362e89dfbc3e43c345a964c"),
+    "subj/train-00000-of-00001.parquet": (_SUBJ, "e8ed5ad1b00dc548850b5d7b5ae44c158904b52b218bbc4ec9c7b90cc9ec6814"),
+    "subj/test-00000-of-00001.parquet": (_SUBJ, "819044c262563209ac3afc53a2c8dbbf9479bc1f1de9bffc367daa23c32443b6"),
 }
 
 
@@ -1119,6 +1136,29 @@ def _load_text(cfg, root):
         evaluation = TextDataset(_glue_sst2_examples(root, "validation"), tokenizer, cfg.max_length)
         cfg.length_stats = {"train": train.stats, "validation": evaluation.stats}
         return train, evaluation
+
+    if cfg.dataset in ("trec6", "emotion", "snips", "subj"):
+        import pyarrow.parquet as pq
+
+        ds = cfg.dataset
+        cfg.dataset_source = {"trec6": "SetFit/TREC-QC", "emotion": "dair-ai/emotion",
+                              "snips": "lweime/snips", "subj": "SetFit/subj"}[ds]
+        cfg.train_splits = ["train"]
+        cfg.server_eval_split = "test"
+
+        def parquet_examples(split):
+            path = _text_file(root, f"{ds}/{split}-00000-of-00001.parquet")
+            table = pq.read_table(path, columns=["text", "label"])
+            for text, label in zip(table["text"].to_pylist(), table["label"].to_pylist(),
+                                   strict=True):
+                if not 0 <= int(label) < DATASETS[ds][0]:
+                    raise ValueError(f"Invalid {ds} label {label} in {path}")
+                yield text, int(label)
+
+        train = TextDataset(parquet_examples("train"), tokenizer, cfg.max_length)
+        test = TextDataset(parquet_examples("test"), tokenizer, cfg.max_length)
+        cfg.length_stats = {"train": train.stats, "test": test.stats}
+        return train, test
 
     def examples(split):
         filename = f"{split}.csv" if cfg.dataset == "agnews" else f"stsa.fine.{split}"
