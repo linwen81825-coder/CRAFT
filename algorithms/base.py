@@ -387,7 +387,7 @@ def get_label(cfg):
 # ============================================================================
 
 
-def args_parser(algorithm_name=None):
+def args_parser(algorithm_name=None, *, configure=None):
     """Parse command-line arguments for federated learning experiments."""
     args = argparse.ArgumentParser()
 
@@ -472,6 +472,8 @@ def args_parser(algorithm_name=None):
         for key, value in private.items():
             group.add_argument(f"--{key}", type=type(value), default=argparse.SUPPRESS,
                                help=f"algorithm default: {value}")
+    if configure is not None:
+        configure(args)
     return args.parse_args()
 
 
@@ -944,6 +946,8 @@ _TEXT_FILES = {
     "stsa.fine.train": (_SST, "9b52b5f686ed438d4d0274c385369251b3d579b578fddd340ba8a9bae2ca4bee"),
     "stsa.fine.dev": (_SST, "b2f76c62b960f9fda5c6d751edb125abab4f878eb94a8754239b7f4af647f4c3"),
     "stsa.fine.test": (_SST, "0e2ebb450c231f7b3d67fc932066e7bb26ae7bad8c88488f45ed44ef02eb3c73"),
+    "train.jsonl": (_TREC6, "2ccf359da160a8e461c4d85cc4b20aafe5defc3175489fc4f93e9ede20f0f215"),
+    "test.jsonl": (_TREC6, "fafc3f4576ccfb08a8d8e95a3a93041ebf61deaa8a020e26963617f171bdc6e6"),
     "trec6/train-00000-of-00001.parquet": (_TREC6, "6f460ed73e7b1406ffe77e3c003979854e8d36cab65ee70af8e0735bc15b15bf"),
     "trec6/test-00000-of-00001.parquet": (_TREC6, "a58df94b4ed5a29ebf06a4a7728e5c2e92ba6368e64fd555810b88cd1e145d3a"),
     "emotion/train-00000-of-00001.parquet": (_EMOTION, "10817f0f2ea42358bc62f69a09dfb8bd71701727df6d5a387bea742f3ea06417"),
@@ -1138,15 +1142,28 @@ def _load_text(cfg, root):
         return train, evaluation
 
     if cfg.dataset in ("trec6", "emotion", "snips", "subj"):
-        import pyarrow.parquet as pq
-
         ds = cfg.dataset
         cfg.dataset_source = {"trec6": "SetFit/TREC-QC", "emotion": "dair-ai/emotion",
                               "snips": "lweime/snips", "subj": "SetFit/subj"}[ds]
         cfg.train_splits = ["train"]
         cfg.server_eval_split = "test"
 
-        def parquet_examples(split):
+        def split_examples(split):
+            # SetFit publishes JSONL. Never combine different label encodings.
+            if ds == "trec6" and not all(
+                (root / ds / f"{part}-00000-of-00001.parquet").exists()
+                for part in ("train", "test")
+            ):
+                cfg.dataset_source = "SetFit/TREC-QC:label_coarse"
+                with _text_file(root / ds, f"{split}.jsonl").open(encoding="utf8") as stream:
+                    for line in stream:
+                        row = json.loads(line)
+                        label = int(row["label_coarse"])
+                        if not 0 <= label < 6:
+                            raise ValueError("Invalid TREC-6 coarse label")
+                        yield row["text"], label
+                return
+            import pyarrow.parquet as pq
             path = _text_file(root, f"{ds}/{split}-00000-of-00001.parquet")
             table = pq.read_table(path, columns=["text", "label"])
             for text, label in zip(table["text"].to_pylist(), table["label"].to_pylist(),
@@ -1155,8 +1172,8 @@ def _load_text(cfg, root):
                     raise ValueError(f"Invalid {ds} label {label} in {path}")
                 yield text, int(label)
 
-        train = TextDataset(parquet_examples("train"), tokenizer, cfg.max_length)
-        test = TextDataset(parquet_examples("test"), tokenizer, cfg.max_length)
+        train = TextDataset(split_examples("train"), tokenizer, cfg.max_length)
+        test = TextDataset(split_examples("test"), tokenizer, cfg.max_length)
         cfg.length_stats = {"train": train.stats, "test": test.stats}
         return train, test
 
@@ -1534,7 +1551,7 @@ class SwitchSmall8(nn.Module):
     def moe_layers(self):
         return [m for m in self.modules() if isinstance(m, MoEFFN)]
 
-    def forward(self, ids, *, return_aux=False):
+    def forward(self, ids, *, return_aux=False, return_features=False):
         if self.multiple_choice:
             if ids.ndim != 3 or ids.size(1) != 4:
                 raise ValueError("Expected OpenBookQA inputs of shape [questions, 4, tokens]")
@@ -1548,6 +1565,8 @@ class SwitchSmall8(nn.Module):
         for block in self.blocks:
             x = block(x, bias, valid, aux)
         pooled = (self.norm(x) * valid.unsqueeze(-1)).sum(1) / valid.sum(1, keepdim=True).clamp_min(1)
+        if return_features:
+            return pooled
         logits = self.head(self.dropout(pooled))
         if self.multiple_choice:
             logits = logits.reshape(-1, 4)
@@ -1720,6 +1739,7 @@ class Clients:
         self.device = cfg.device
         self.datasets = dataset
         self.local_policy = None
+        self.restore_client = None
 
     def local_update(self, model_server, selected_clients, round_t):
         """Run local training for each selected client and collect their updates."""
@@ -1744,6 +1764,8 @@ class Clients:
         # Local training for each selected client.
         for client_i in selected_clients:
             model_i = copy.deepcopy(model_server).train()
+            if self.restore_client is not None:
+                self.restore_client(model_i, client_i)
             if policy is not None:
                 policy.begin_client(model_i)
             if collect_activation:
@@ -2297,7 +2319,8 @@ def evaluate_server_test(cfg, server, dataset, log, phase, round_t, run_time=Non
     with torch.inference_mode():
         for batch in loader:
             data, label = move_batch_to_device(batch, device)
-            preds = server.model(data)
+            predict = getattr(getattr(server, "algorithm", None), "predict", server.model)
+            preds = predict(data)
             batch_loss = server.model.loss(preds, label)
             n = int(label.shape[0])
             loss_sum += float(batch_loss.item()) * n
