@@ -1,4 +1,4 @@
-# TREC-6 与 SUBJ 的五个对比方法
+# TREC-6 与 SUBJ 的联邦 MoE 对比方法
 
 ## 运行
 
@@ -17,7 +17,7 @@ python -u algorithms/run_comparisons.py --methods ddome fedmoe_da somfed_adapted
 
 ## 公共设置
 
-启动器不覆盖 base.py 的模型、划分、客户端优化器和训练参数。当前两套文本预设均为 SwitchSmall8，随机初始化，dim=128，6 层，第 2、4、6 层各 8 个内部专家，Top-1，aux=0.01，最大长度 64。100 个客户端，每轮 10 个，Dirichlet α=0.1，每人至少 5 条，seed=77，E=1，bs=20，AdamW，lr=0.0003，weight_decay=0.01，lr_decay=0.999。原循环包含 0 和 T，T=500 共更新 501 次。图中若使用 200 抽 20，请先核对旧实验配置。单独入口支持 base.py 原有命令行参数。
+启动器不覆盖 base.py 的模型、划分、客户端优化器和训练参数。当前两套文本预设均为 SwitchSmall8，随机初始化，dim=128，6 层，第 2、4、6 层各 8 个内部专家，Top-1，aux=0.01，最大长度 64。200 个客户端，每轮 20 个，Dirichlet α=0.1，每人至少 5 条，seed=77，E=1，bs=20，SGD，lr=0.005，weight_decay=0，lr_decay=0.999。原循环包含 0 和 T，T=500 共更新 501 次。单独入口支持 base.py 原有命令行参数。
 
 TREC-6 用 SetFit/TREC-QC 的 label_coarse，5452/500。SUBJ 用 SetFit/subj 的 label，8000/2000。两者优先使用完整、通过哈希检查的旧 Parquet 缓存，否则下载 JSONL。比较时核对 dataset_source、partition_summary.json、样本量及实际优化器。训练预算有下述区别，尤其是公共数据、外层整模型数量、锚采样、预训练编码器和测试时集成。
 
@@ -50,3 +50,25 @@ FedMoE-DA 与 FedVLA-EDA 在统一测试集上平均当轮参与者的预测概�
 ```bash
 python -m pytest -q tests/test_trec_baselines.py tests/test_language_tasks.py tests/test_algorithm_config.py
 ```
+
+## 新增的两个联邦 MoE 对照
+
+只跑新增两组时，在仓库根目录执行以下命令。默认依次跑 TREC-6、SUBJ，只跑一个数据集时追加 `--datasets trec6` 或 `--datasets subj`。不指定方法时保持原有五组队列。
+
+```bash
+python -u algorithms/run_comparisons.py --methods ub_smoe_adapted fedemoe_adapted
+```
+
+两组都用原有客户端划分和随机采样，不需要公共样本、预训练权重或额外分类头。模型均为完整的 SwitchSmall8，评估单个全局模型。报告实验时请保留 adapted 标记，说明以下适配。实现见 [switch_comparisons.py](algorithms/switch_comparisons.py)。
+
+### UB-SMoE adapted
+
+参考 [作者仓库](https://github.com/vantuan5644/UB-SMoE/tree/release/ub_smoe) 的 model、trainer、aggregator。原版异构 Top-K 和 LoRA 改为全客户端 Top-1 与完整参数训练。保留候选数从 2 调为 0，避免锁定唯一候选。每层按样本权重与专家利用率乘积归一化聚合专家；未收到路由时回退到样本加权。其他参数按样本量加权。服务器路由偏置使用 0.5 动量，训练和评估都使用偏置。
+
+从第二轮开始，用上一轮全局专家变化的反方向给当前批次未激活的专家补梯度。各客户端 K 一致，缩放因子为 1。按原实现将补偿梯度总范数缩放到真实梯度范数的 0.1 倍，统一步长因子在归一化中抵消。可通过单独入口的 `--pg_scale` 修改。查看 summary.json 中的 phi 和 pg_parameter_injections（参数张量次数）。恢复评估时构造一次 UBSMoE 实例并调用其 load_checkpoint 载入整个 final.pt，单独加载 server 不包含路由偏置。
+
+### FedEMoE adapted
+
+参考 [CIKM 作者仓库](https://github.com/Stephen-Chow1/FedEMoE-CIKM) 的 experiments/client.py、egca.py、server.py 和 utils/edl_loss.py。保留 Switch Top-1，省去原版动态 K 和独立专家分类头。共享分类 logits 用于 CE、EDL 均方误差和退火 KL。训练后对本地训练集额外做一次无梯度前向。每句对每层实际选到的各专家各贡献一次共享分类头的 Softplus 证据，同句多次选中不重复计数。这个代理量无法区分同一句中不同专家各自的分类置信度。
+
+模型池大小为当轮参与数，按参与顺序下发。每个槽从其他槽抽至多四个父模型。根据全池证据余弦差异切换融合与重组（默认 `--egca_tau 0.5`）。融合按类别证据归一化后对活跃类取均值，应用于 FFN 和对应路由行，共享分类头按跨层汇总的类别证据逐行融合。重组按证据选主干，逐层贪心匹配专家及其路由行。池均值用于全局评估，下一轮继续下发池内模型。查看 summary.json 中的 fusion_probability、fused 和 pool_size。final.pt 包含整个池，磁盘和显存需求较高。

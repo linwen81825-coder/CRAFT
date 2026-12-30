@@ -1,4 +1,4 @@
-"""Run only the five comparison methods. All common training defaults come from base.py."""
+"""Run selected comparison methods. All common training defaults come from base.py."""
 import argparse
 import subprocess
 import sys
@@ -8,7 +8,12 @@ DATASETS = ('trec6', 'subj')
 METHODS = ('fedmoe_da', 'fedvla_eda', 'fed_moe', 'ddome', 'somfed_adapted')
 
 
+SWITCH_METHODS = ('ub_smoe_adapted', 'fedemoe_adapted')
+
+
 def method_options(dataset, method):
+    if method in SWITCH_METHODS:
+        return []
     return {
         'fedmoe_da': ['--peers', '3', '--temperature', '0.5', '--refresh', '1'],
         'fedvla_eda': [],
@@ -37,7 +42,7 @@ def command(args, dataset, method):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--datasets', nargs='+', choices=DATASETS, default=DATASETS)
-    parser.add_argument('--methods', nargs='+', choices=METHODS, default=METHODS)
+    parser.add_argument('--methods', nargs='+', choices=METHODS + SWITCH_METHODS, default=METHODS)
     parser.add_argument('--preset', choices=['source', 'v2', 'original'], default='source')
     parser.add_argument('--output_dir', default='outputs/source_comparisons')
     parser.add_argument('--dataset_root')

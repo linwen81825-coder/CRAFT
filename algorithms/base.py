@@ -1826,6 +1826,8 @@ class Clients:
                         train_correct += (pred.argmax(dim=1) == labels).sum()
                         train_seen += batch_n
                     backward_local(loss, balance, layers)
+                    if hasattr(policy, "after_backward"):
+                        policy.after_backward(model_i)
                     optimizer.step()
             if collect_activation:
                 # Counts are per-round statistics: they are reported next to the

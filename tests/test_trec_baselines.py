@@ -14,8 +14,8 @@ from somfed_adapted import assess, cosine_peers
 
 def test_trec_preset():
     c = base.load_cfg(Namespace(dataset='trec-6'), 'fedmoe_da')
-    assert (c.m, c.frac, c.bs, c.T, c.E, c.seed) == (100, 10, 20, 500, 1, 77)
-    assert (c.dim, c.top_k, c.num_experts, c.optimizer, c.lr) == (128, 1, 8, 'adamw', .0003)
+    assert (c.m, c.frac, c.bs, c.T, c.E, c.seed) == (200, 20, 20, 500, 1, 77)
+    assert (c.dim, c.top_k, c.num_experts, c.optimizer, c.lr) == (128, 1, 8, 'sgd', .005)
 
 
 def test_eda():
@@ -107,7 +107,7 @@ def test_comparison_queue_preserves_base_defaults(monkeypatch):
     args = Namespace(dataset_root=None, encoder=None, output_dir='test', preset='source')
     assert set(runs.METHODS) == {'fedmoe_da', 'fed_moe', 'ddome', 'fedvla_eda', 'somfed_adapted'}
     for ds in ('subj', 'trec6'):
-        for method in runs.METHODS:
+        for method in runs.METHODS + runs.SWITCH_METHODS:
             monkeypatch.setattr(sys, 'argv', runs.command(args, ds, method)[2:])
             cfg = base.load_cfg(base.args_parser(configure=tb.options), method)
             expected = base.load_cfg(Namespace(dataset=ds), method)

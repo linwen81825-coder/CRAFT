@@ -9,6 +9,7 @@ from torch.nn import functional as F
 
 import base
 from fedmoe_sent140 import FedMoE
+from switch_comparisons import UBSMoE, FedEMoE, SwitchMethod
 from somfed_adapted import SOMFedAdapted
 
 
@@ -340,11 +341,14 @@ class DDOMEClients(base.Clients):
                     lr=base.resolve_round_lr(cfg, round_t))
 
 
-METHODS = {"somfed_adapted": SOMFedAdapted, 'fedmoe_da': FedMoEDA, 'fedvla_eda': FedVLAEDA, 'ddome': DDOME, 'fed_moe': FedMoE}
+METHODS = {"ub_smoe_adapted": UBSMoE, "fedemoe_adapted": FedEMoE,
+           "somfed_adapted": SOMFedAdapted, 'fedmoe_da': FedMoEDA, 'fedvla_eda': FedVLAEDA, 'ddome': DDOME, 'fed_moe': FedMoE}
 
 
 def options(parser):
     parser.set_defaults(dataset='trec6')
+    parser.add_argument('--pg_scale', type=float, default=.1)
+    parser.add_argument('--egca_tau', type=float, default=.5)
     parser.add_argument("--threshold", type=float, default=.6)
     parser.add_argument("--clusters", type=int, default=4)
     parser.add_argument("--calibration", type=int, default=128)
@@ -384,6 +388,10 @@ def main():
         raise ValueError('Require 1 <= subset <= outer < m and 1 <= anchor_count <= outer')
     if cfg.method == "somfed_adapted" and not (-1 <= cfg.threshold <= 1 and 1 <= cfg.clusters <= cfg.calibration//4 and cfg.calibration <= base.DATASETS[cfg.dataset][1]):
         raise ValueError("Invalid threshold, clusters or calibration")
+    if cfg.method == 'ub_smoe_adapted' and not 0 <= cfg.pg_scale < float('inf'):
+        raise ValueError('Require finite pg_scale >= 0')
+    if cfg.method == 'fedemoe_adapted' and not 0 < cfg.egca_tau < float('inf'):
+        raise ValueError('Require finite egca_tau > 0')
     base.set_seed(cfg.seed)
     base.select_device(cfg)
     data = base.init_dataset(cfg)
@@ -402,6 +410,8 @@ def main():
     else:
         clients = base.Clients(cfg, data)
         clients.restore_client = server.algorithm.restore_client
+        if isinstance(server.algorithm, SwitchMethod):
+            clients.local_policy = server.algorithm
     base.FL_train(cfg, server, clients, data)
     torch.save(server.algorithm.checkpoint(), Path(cfg.dir_res) / 'final.pt')
 
