@@ -78,6 +78,7 @@ class FedVLAEDA(PrivateState):
         by_block = {i: eda_weights(torch.tensor([res['expert_token_counts'][c][i]
                                                 for c in uploads], device=device))
                     for i in self.cfg.moe_layers}
+        res['method_stats'] = {'layer_weights': {i: w.tolist() for i, w in by_block.items()}}
         uniform = torch.full((len(uploads),), 1 / len(uploads), device=device)
         for c, state in uploads.items():
             self.clients[c] = snapshot(state, self.initial)
@@ -103,17 +104,26 @@ class FedMoEDA(PrivateState):
         uploads = res['models']
         states = list(uploads.values())
         n, e = len(states), self.cfg.num_experts
+        stats = res.setdefault('method_stats', {})
         for layer in self.cfg.moe_layers:
             prefix = f'blocks.{layer}.ffn.'
             router = prefix + 'router.weight'
             # Re-index stale proxy rows by client ID as the participating set changes.
             current = [s[router] for s in states]
-            rows = [self.proxies.get((cid, layer), w).to(w.device)
-                    for cid, w in zip(uploads, current)]
+            rows = current if self.cfg.refresh == 1 else [
+                self.proxies.get((cid, layer), w).to(w.device)
+                for cid, w in zip(uploads, current)]
             weights = proxy_weights(torch.cat(rows), self.cfg.peers, self.cfg.temperature)
-            for cid, w in zip(uploads, current):
-                if self.round % self.cfg.refresh == 0 or (cid, layer) not in self.proxies:
-                    self.proxies[cid, layer] = w.cpu().clone()
+            ids = torch.arange(n*e, device=weights.device) % e
+            cross = ids[:, None] != ids[None, :]
+            stats[f'layer_{layer}'] = {
+                'cross_index_mass': float(weights[cross].sum()/len(ids)),
+                'self_mass': float(weights.diag().mean()),
+                'entropy': float(torch.special.entr(weights).sum(1).mean())}
+            if self.cfg.refresh != 1:
+                for cid, w in zip(uploads, current):
+                    if self.round % self.cfg.refresh == 0 or (cid, layer) not in self.proxies:
+                        self.proxies[cid, layer] = w.cpu().clone()
             for suffix in server.model.blocks[layer].ffn.experts[0].state_dict():
                 keys = [f'{prefix}experts.{i}.{suffix}' for i in range(e)]
                 mixed = mix([s[k] for s in states for k in keys], weights)
@@ -231,7 +241,12 @@ class FedMoE(PrivateState):
                 self.alpha.clamp_(0, 1)
         self.gate.eval()
         with torch.no_grad():
-            self.sync(uploads, self.gate(x).softmax(1).T @ confidence)
+            corr = self.gate(x).softmax(1).T @ confidence
+            self.sync(uploads, corr)
+            res['method_stats'] = {
+                'alpha': float(self.alpha),
+                'client_weight_entropy': float(torch.special.entr(corr.softmax(1)).sum(1).mean()),
+                'gate_entropy': float(entropy.detach())}
 
 
 def anchor_map(cfg, data):
@@ -374,7 +389,9 @@ class DDOMEClients(base.Clients):
                 online_mean(averages, j, m, counts[j])
             tables = [base.collect_layer_token_counts(m) for m in experts]
             dispatch[cid] = {i: np.sum([d[i] for d in tables], axis=0).tolist() for i in tables[0]}
-        return dict(models=averages, selected_clients=list(map(int, selected_clients)),
+        outer_counts = [counts.get(i, 0) for i in range(cfg.outer)]
+        return dict(models=averages, method_stats={'outer_counts': outer_counts},
+                    selected_clients=list(map(int, selected_clients)),
                     client_train_metrics=metrics, expert_token_counts=dispatch,
                     lr=base.resolve_round_lr(cfg, round_t))
 
@@ -406,8 +423,8 @@ def options(parser):
 def main():
     args = base.args_parser(configure=options)
     cfg = base.load_cfg(args, args.method)
-    if cfg.dataset != 'trec6' or min(cfg.bs, cfg.E, cfg.frac) <= 0:
-        raise ValueError('Requires trec6 and positive bs, E, frac')
+    if cfg.dataset not in ('trec6', 'subj') or min(cfg.bs, cfg.E, cfg.frac) <= 0:
+        raise ValueError('Requires trec6 or subj and positive bs, E, frac')
     if cfg.method == 'fedmoe_da' and (cfg.temperature <= 0 or cfg.peers < 0 or cfg.refresh < 1):
         raise ValueError('Invalid temperature, peers or refresh')
     if cfg.method == 'fed_moe' and not (0 < cfg.moving < 1 and 1 <= cfg.infer_k <= cfg.routed
@@ -416,7 +433,7 @@ def main():
     if cfg.method == 'ddome' and not (1 <= cfg.subset <= cfg.outer < cfg.m
                                       and 0 < cfg.anchor_count <= cfg.outer):
         raise ValueError('Require 1 <= subset <= outer < m and 1 <= anchor_count <= outer')
-    if cfg.method == "somfed_adapted" and not (-1 <= cfg.threshold <= 1 and 1 <= cfg.clusters <= cfg.calibration//4 and cfg.calibration <= base.DATASETS["trec6"][1]):
+    if cfg.method == "somfed_adapted" and not (-1 <= cfg.threshold <= 1 and 1 <= cfg.clusters <= cfg.calibration//4 and cfg.calibration <= base.DATASETS[cfg.dataset][1]):
         raise ValueError("Invalid threshold, clusters or calibration")
     base.set_seed(cfg.seed)
     base.select_device(cfg)

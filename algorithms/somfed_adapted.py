@@ -5,7 +5,7 @@ from torch.nn import functional as F
 import base
 
 
-def cosine_peers(states, threshold):
+def cosine_peers(states, threshold, stats=None):
     # Accumulate the model Gram matrix one parameter tensor at a time.
     gram = next(iter(states[0].values())).new_zeros(len(states), len(states))
     for key in states[0]:
@@ -14,6 +14,11 @@ def cosine_peers(states, threshold):
     norm = gram.diag().clamp_min(1e-12).sqrt()
     similarity = gram / norm[:, None] / norm[None, :]
     keep = (similarity >= threshold).fill_diagonal_(True)
+    if stats is not None and len(states) > 1:
+        mask = ~torch.eye(len(states), dtype=torch.bool, device=gram.device)
+        pairs = similarity[mask]
+        stats.update(cosine_min=float(pairs.min()), cosine_mean=float(pairs.mean()),
+                     cosine_max=float(pairs.max()), peer_fraction=float(keep[mask].float().mean()))
     return keep.float() / keep.sum(1, keepdim=True)
 
 
@@ -94,7 +99,8 @@ class SOMFedAdapted:
     @torch.no_grad()
     def aggregate(self, server, res):
         states = list(res['models'].values())
-        w = cosine_peers(states, self.cfg.threshold)
+        stats = res.setdefault('method_stats', {})
+        w = cosine_peers(states, self.cfg.threshold, stats)
         active = list(res['models'])
         for cid in active:
             self.clients[cid] = {}
@@ -120,6 +126,8 @@ class SOMFedAdapted:
                 mask = self.groups == i
                 if mask.sum() >= 4:
                     targets[mask] = assess(features[:, mask.repeat(2)])
+        stats['selected_per_expert'] = torch.bincount(targets, minlength=len(active)).tolist()
+        stats['cluster_sizes'] = torch.bincount(self.groups, minlength=self.cfg.clusters).tolist()
         # Fit a linear gate to cluster-to-expert assignments, without task labels.
         gram = self.z.T @ self.z
         gram.diagonal().add_(.1)

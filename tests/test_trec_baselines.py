@@ -99,3 +99,50 @@ def test_somfed_peer_and_pretext():
     features = torch.ones(2, 16, 3)
     features[1, 8:] *= -1
     assert assess(features) == 1
+
+
+def test_comparison_queue_preserves_base_defaults(monkeypatch):
+    import run_comparisons as runs
+    args = Namespace(dataset_root=None, encoder=None, output_dir='test', preset='v2')
+    assert set(runs.METHODS) == {'fedmoe_da', 'fed_moe', 'ddome', 'fedvla_eda', 'somfed_adapted'}
+    for ds in ('subj', 'trec6'):
+        for method in runs.METHODS:
+            monkeypatch.setattr(sys, 'argv', runs.command(args, ds, method)[2:])
+            cfg = base.load_cfg(base.args_parser(configure=tb.options), method)
+            expected = base.load_cfg(Namespace(dataset=ds), method)
+            for name in expected:
+                if name not in ('output_dir', 'run_name'):
+                    assert cfg[name] == expected[name], (ds, method, name)
+            if method == 'somfed_adapted':
+                assert cfg.clusters == expected.num_classes
+
+
+def test_refresh_one_uses_current_proxies(monkeypatch):
+    cfg = base.load_cfg(Namespace(dataset='subj', dim=8, device='cpu'), 'fedmoe_da')
+    cfg.refresh, cfg.peers, cfg.temperature = 1, 3, .5
+    model = base.SwitchSmall8(cfg)
+    algo = tb.FedMoEDA(cfg, model, None)
+    server = SimpleNamespace(model=model)
+    for i in cfg.moe_layers:
+        algo.proxies[5, i] = torch.zeros(8, 8)
+    rows = []
+    original = tb.proxy_weights
+
+    def observe(u, peers, temperature):
+        rows.append(u)
+        return original(u, peers, temperature)
+
+    monkeypatch.setattr(tb, 'proxy_weights', observe)
+    res = {'models': {5: tb.snapshot(model.state_dict())}}
+    algo.aggregate(server, res)
+    assert len(rows) == len(cfg.moe_layers)
+    for i, u in zip(cfg.moe_layers, rows):
+        torch.testing.assert_close(u, model.blocks[i].ffn.router.weight)
+        assert 0 <= res['method_stats'][f'layer_{i}']['cross_index_mass'] <= 1
+
+
+def test_somfed_threshold_diagnostics():
+    stats = {}
+    cosine_peers([{'a': torch.tensor([v])} for v in (1., 1., -1.)], .6, stats)
+    assert stats['cosine_min'] == -1 and stats['cosine_max'] == 1
+    assert abs(stats['peer_fraction'] - 1/3) < 1e-6

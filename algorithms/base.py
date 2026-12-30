@@ -954,6 +954,8 @@ _TEXT_FILES = {
     "emotion/test-00000-of-00001.parquet": (_EMOTION, "6f8407fa1ca9c310f55781f082ed73812f6551e8dda2c61973123a121869245b"),
     "snips/train-00000-of-00001.parquet": (_SNIPS, "60bfccc09c1c260c6d00e7c990ce41a25f3a57c55ab26ba05841c5ffa6777e70"),
     "snips/test-00000-of-00001.parquet": (_SNIPS, "3605cd964e4fcb99629d2666ca2fb64efb79e4f57362e89dfbc3e43c345a964c"),
+    "subj/train.jsonl": (_SUBJ, "2bf604a266b0c8511313ecee1e833661eadb71174bf6f5c193bd6e5907694bf7"),
+    "subj/test.jsonl": (_SUBJ, "d8fafc2b8d3a3b25f8db737915acece988421ee2d2461080f926ceab26ff96f6"),
     "subj/train-00000-of-00001.parquet": (_SUBJ, "e8ed5ad1b00dc548850b5d7b5ae44c158904b52b218bbc4ec9c7b90cc9ec6814"),
     "subj/test-00000-of-00001.parquet": (_SUBJ, "819044c262563209ac3afc53a2c8dbbf9479bc1f1de9bffc367daa23c32443b6"),
 }
@@ -962,9 +964,10 @@ _TEXT_FILES = {
 def _text_file(root, name):
     path = root / name
     prefix, digest = _TEXT_FILES[name]
+    remote = Path(name).name if name.startswith("subj/") and name.endswith(".jsonl") else name
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
-        torch.hub.download_url_to_file(prefix + name, str(path), hash_prefix=digest)
+        torch.hub.download_url_to_file(prefix + remote, str(path), hash_prefix=digest)
     if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
         raise ValueError(f"Unexpected contents of {path}. Check the dataset cache.")
     return path
@@ -1150,17 +1153,20 @@ def _load_text(cfg, root):
 
         def split_examples(split):
             # SetFit publishes JSONL. Never combine different label encodings.
-            if ds == "trec6" and not all(
+            if ds in ("trec6", "subj") and not all(
                 (root / ds / f"{part}-00000-of-00001.parquet").exists()
                 for part in ("train", "test")
             ):
-                cfg.dataset_source = "SetFit/TREC-QC:label_coarse"
-                with _text_file(root / ds, f"{split}.jsonl").open(encoding="utf8") as stream:
+                field = "label_coarse" if ds == "trec6" else "label"
+                cfg.dataset_source = cfg.dataset_source.split(":")[0] + ":" + field
+                cache = root / ds if ds == "trec6" else root
+                filename = f"{split}.jsonl" if ds == "trec6" else f"subj/{split}.jsonl"
+                with _text_file(cache, filename).open(encoding="utf8") as stream:
                     for line in stream:
                         row = json.loads(line)
-                        label = int(row["label_coarse"])
-                        if not 0 <= label < 6:
-                            raise ValueError("Invalid TREC-6 coarse label")
+                        label = int(row[field])
+                        if not 0 <= label < DATASETS[ds][0]:
+                            raise ValueError(f"Invalid {ds} label")
                         yield row["text"], label
                 return
             import pyarrow.parquet as pq
@@ -2154,7 +2160,8 @@ def FL_train(cfg, server, clients, dataset):
                         "test_acc": test_acc_percent,
                     },
                     "best_acc": float(best_acc),
-                    "aggregation_info": {"method": str(getattr(cfg, "alg", ""))},
+                    "aggregation_info": {"method": str(getattr(cfg, "alg", "")),
+                                         **res_clients.get("method_stats", {})},
                     "client_diagnostics": _client_train_diagnostics(
                         res_clients.get("client_train_metrics")
                     ),

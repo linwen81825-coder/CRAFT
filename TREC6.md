@@ -1,4 +1,35 @@
-# TREC-6 对比实验
+# TREC-6 与 SUBJ 对比实验
+
+## 统一运行五个方法
+
+先安装下文列出的基础依赖及 DDOME 依赖。在仓库根目录运行以下命令，按数据集依次执行 10 个独立进程。队列不包含 FedAvg 或 Ours，不读取或覆盖旧结果。单个运行失败后继续其余任务，结束时列出失败任务并返回非零退出码。
+
+```bash
+python algorithms/run_comparisons.py --dry-run
+python -u algorithms/run_comparisons.py
+```
+
+只跑一个数据集或补跑指定算法时可用以下命令。
+
+```bash
+python -u algorithms/run_comparisons.py --datasets subj --methods fed_moe fedmoe_da
+```
+
+模型、轮次、采样、优化器等公共参数全部由 base.py 的数据集预设解析。两个数据集默认均为 100 抽 10，T=500，对应日志 0 至 500。SUBJ 为 8000 条训练、2000 条测试，使用 SetFit/subj 的 label 字段。若已有完整、校验通过的 Parquet 缓存则复用，否则下载 JSONL。DDOME 需要联网加载冻结编码器或指定本地 `--encoder`。输出在 `outputs/comparisons/<dataset>/<method>/`，重名自动加后缀。
+
+默认队列采用以下 V2 专属设置。加 `--preset original` 可复用原有专属默认值。直接调用 trec_baselines.py 同样保留原参数，支持 `--dataset subj`。所有改动均为待实测设置。不要依据测试集排名挑选版本。归档 FedAvg 若使用不同训练配置，应单独说明。
+
+| 方法 | V2 专属设置 | 每轮 summary.json 的 aggregation_info |
+|---|---|---|
+| FedMoE-DA | P=3，温度 0.5，refresh=1 使用本轮路由代理 | 各层跨编号权重、自身权重与熵 |
+| FedVLA-EDA | 保持原算法 | 每层按 selected_clients 顺序的权重 |
+| Fed-MoE | 内循环 10 步，门控学习率 0.001，仍从训练划分中预留 128 条 | α、末批客户端权重熵及门控熵 |
+| DDOME | 外层选 3 个，每轮抽取 3 个锚客户端 | 外层各模型被选择次数 |
+| SOMFed 适配版 | TREC-6 聚 6 类，SUBJ 聚 2 类，256 条无标签训练样本，阈值仍为 0.6 | 非对角余弦范围、均值、通过比例、簇大小和各候选分配量 |
+
+Fed-MoE 的客户端训练样本总数为 TREC-6 5324、SUBJ 7872。DDOME 的锚采样会改变入选客户端。不同方法的整模型数量、测试时集成和预训练资源也有差异。以下为原版单独入口的默认值和方法细节。
+
+## 单独运行与原始设置
 
 在仓库根目录执行。先按 README 安装匹配的 PyTorch 与 torchvision 以及基础依赖。DDOME 额外需要 transformers 和 safetensors。
 
