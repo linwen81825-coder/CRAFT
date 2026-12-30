@@ -57,6 +57,9 @@ DEFAULT_CONFIG = {
     "data_protocol": "cifar10_official",
     "server_eval_bs": 256,
     "dataset_root": None,
+    "max_length": 64,
+    "embedding_dim": 128,
+    "min_samples": 5,
 
     # ---- SwitchViT 模型结构 ----
     "input_size": 32,
@@ -66,22 +69,22 @@ DEFAULT_CONFIG = {
     "depth": 6,
     "num_heads": 4,
     "mlp_ratio": 4.0,
-    "num_experts": 4,
-    "top_k": 2,
+    "num_experts": 8,
+    "top_k": 1,
     "moe_layers": [1, 3, 5],  # 0-based，对应第 2/4/6 个 block
     "capacity_factor": 0.0,
     "token_dropping": False,
-    "aux_loss_coef": 0.0,
+    "aux_loss_coef": 0.01,
 
     # ---- 客户端采样与数据划分 ----
     "m": 200,
     "frac": 20,
     "partition": "dir",  # iid 或 dir(dirichlet)
     "dir_alpha": 0.1,
-    "balance": 0,
+    "balance": False,
 
     # ---- 服务端聚合 ----
-    "server_lr": 0.1,
+    "server_lr": 1.0,
     "shared_server_lr": 1.0,
     "shared_step_policy": "legacy",  # preserve old FedAvg commands
     "expert_rho_mode": "sample_count",  # sample_count / activation_count / uniform / *_unnorm / sample_activation_count*
@@ -90,7 +93,9 @@ DEFAULT_CONFIG = {
     # ---- 客户端本地训练 ----
     "E": 1,
     "bs": 20,
+    "optimizer": "sgd",
     "lr": 0.005,
+    "weight_decay": 0.0,
     "lr_decay": 0.999,
     "lr_schedule": "exp",  # exp 或 cosine
     "lr_min": 0.0,
@@ -172,27 +177,26 @@ def load_cfg(arg, algorithm_name: str):
     if name not in DATASETS:
         raise ValueError(f"Unknown dataset {name}. Choose from {tuple(DATASETS)}")
     text = name in TEXT_LENGTHS
-    small = name in ("sst2", "sst5", "trec6", "emotion", "snips", "subj")
     paired = name in ("obqa", "wic", "boolq")
     model = "switch_transformer" if text else "switch_vit"
-    optimizer = str(overrides.get("optimizer", "adamw" if text else "sgd")).lower()
+    optimizer = str(overrides.get("optimizer", DEFAULT_CONFIG["optimizer"])).lower()
     if optimizer not in ("adamw", "sgd"):
         raise ValueError("optimizer must be adamw or sgd")
     preset = dict(model=model, data_protocol=f"{name}_official",
-                  min_samples=5 if small or paired else 20, lr=0.0003 if optimizer == "adamw" else 0.005,
+                  min_samples=DEFAULT_CONFIG["min_samples"],
+                  max_length=DEFAULT_CONFIG["max_length"],
+                  lr=0.0003 if optimizer == "adamw" else 0.005,
                   weight_decay=0.01 if optimizer == "adamw" else 0.0)
     if name != "cifar10":
         preset["shared_step_policy"] = "unified"
     if text:
         if overrides.get("text_arch", "small8") != "small8":
             raise ValueError("Only text_arch=small8 is supported")
-        preset.update(max_length=TEXT_LENGTHS[name], vocab_size=30522, text_arch="small8",
+        preset.update(vocab_size=30522, text_arch="small8",
                       num_experts=8, top_k=1, dropout=0.1, attention_dropout=0.1,
                       aux_loss_coef=0.01)
     elif "text_arch" in overrides:
         raise ValueError("text_arch only applies to text datasets")
-    if not paired:
-        preset.update(m=100 if small else 200, frac=10 if small else 20)
     if name in ("obqa", "boolq"):
         preset.update(server_eval_bs=64)
     if overrides.get("aux_loss_coef", 0) and preset.get("text_arch") != "small8":
