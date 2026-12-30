@@ -27,6 +27,8 @@ def command(args, dataset, method):
         cmd.extend(['--dataset_root', args.dataset_root])
     if method == 'ddome' and args.encoder:
         cmd.extend(['--encoder', args.encoder])
+    if args.preset == 'source' and method == 'somfed_adapted':
+        cmd.extend(method_options(dataset, method))
     if args.preset == 'v2':
         cmd.extend(method_options(dataset, method))
     return cmd
@@ -36,8 +38,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--datasets', nargs='+', choices=DATASETS, default=DATASETS)
     parser.add_argument('--methods', nargs='+', choices=METHODS, default=METHODS)
-    parser.add_argument('--preset', choices=['v2', 'original'], default='v2')
-    parser.add_argument('--output_dir', default='outputs/comparisons')
+    parser.add_argument('--preset', choices=['source', 'v2', 'original'], default='source')
+    parser.add_argument('--output_dir', default='outputs/source_comparisons')
     parser.add_argument('--dataset_root')
     parser.add_argument('--encoder')
     parser.add_argument('--dry-run', action='store_true')

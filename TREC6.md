@@ -1,59 +1,52 @@
-# TREC-6 与 SUBJ 对比实验
+# TREC-6 与 SUBJ 的五个对比方法
 
-## 统一运行五个方法
+## 运行
 
-先安装下文列出的基础依赖及 DDOME 依赖。在仓库根目录运行以下命令，按数据集依次执行 10 个独立进程。队列不包含 FedAvg 或 Ours，不读取或覆盖旧结果。单个运行失败后继续其余任务，结束时列出失败任务并返回非零退出码。
-
-```bash
-python algorithms/run_comparisons.py --dry-run
-python -u algorithms/run_comparisons.py
-```
-
-只跑一个数据集或补跑指定算法时可用以下命令。
-
-```bash
-python -u algorithms/run_comparisons.py --datasets subj --methods fed_moe fedmoe_da
-```
-
-模型、轮次、采样、优化器等公共参数全部由 base.py 的数据集预设解析。两个数据集默认均为 100 抽 10，T=500，对应日志 0 至 500。SUBJ 为 8000 条训练、2000 条测试，使用 SetFit/subj 的 label 字段。若已有完整、校验通过的 Parquet 缓存则复用，否则下载 JSONL。DDOME 需要联网加载冻结编码器或指定本地 `--encoder`。输出在 `outputs/comparisons/<dataset>/<method>/`，重名自动加后缀。
-
-默认队列采用以下 V2 专属设置。加 `--preset original` 可复用原有专属默认值。直接调用 trec_baselines.py 同样保留原参数，支持 `--dataset subj`。所有改动均为待实测设置。不要依据测试集排名挑选版本。归档 FedAvg 若使用不同训练配置，应单独说明。
-
-| 方法 | V2 专属设置 | 每轮 summary.json 的 aggregation_info |
-|---|---|---|
-| FedMoE-DA | P=3，温度 0.5，refresh=1 使用本轮路由代理 | 各层跨编号权重、自身权重与熵 |
-| FedVLA-EDA | 保持原算法 | 每层按 selected_clients 顺序的权重 |
-| Fed-MoE | 内循环 10 步，门控学习率 0.001，仍从训练划分中预留 128 条 | α、末批客户端权重熵及门控熵 |
-| DDOME | 外层选 3 个，每轮抽取 3 个锚客户端 | 外层各模型被选择次数 |
-| SOMFed 适配版 | TREC-6 聚 6 类，SUBJ 聚 2 类，256 条无标签训练样本，阈值仍为 0.6 | 非对角余弦范围、均值、通过比例、簇大小和各候选分配量 |
-
-Fed-MoE 的客户端训练样本总数为 TREC-6 5324、SUBJ 7872。DDOME 的锚采样会改变入选客户端。不同方法的整模型数量、测试时集成和预训练资源也有差异。以下为原版单独入口的默认值和方法细节。
-
-## 单独运行与原始设置
-
-在仓库根目录执行。先按 README 安装匹配的 PyTorch 与 torchvision 以及基础依赖。DDOME 额外需要 transformers 和 safetensors。
+在仓库根目录按 README 安装基础依赖及匹配的 PyTorch、torchvision。DDOME 额外使用冻结的 BERT 编码器。
 
 ```bash
 python -m pip install transformers==4.57.3 tokenizers==0.22.2 safetensors
-python -u algorithms/trec_baselines.py --method ddome
-python -u algorithms/trec_baselines.py --method fed_moe
-python -u algorithms/trec_baselines.py --method fedmoe_da
-python -u algorithms/trec_baselines.py --method fedvla_eda
-python -u algorithms/trec_baselines.py --method somfed_adapted
+python algorithms/run_comparisons.py --dry-run
+python -u algorithms/run_comparisons.py --methods fed_moe fedvla_eda
+python -u algorithms/run_comparisons.py --methods ddome fedmoe_da somfed_adapted
 ```
 
-默认使用 base.py 的 trec6 预设。100 客户端，每轮抽 10 个，Dirichlet α=0.1，每人至少 5 条，seed 77，E=1，bs=20，AdamW，lr=0.0003，weight_decay=0.01，指数衰减 0.999。模型为随机初始化的 SwitchSmall8，6 层，dim=128，第 2、4、6 层各 8 个内部专家，Top-1，aux=0.01，序列长度上限 64。所有方法沿用仓库的 **0 到 T 闭区间**，默认 T=500 实际更新 501 次。严格 500 次需所有方法都传 `--T 499`。如使用 motivation.py 的 hml 配置，所有命令追加 `--m 200 --frac 20`。只做两轮检查可追加 `--T 1`。
+不加 `--methods` 时运行两个数据集各五组，不含 FedAvg 和 Ours。可用 `--datasets trec6` 或 `--datasets subj` 限制数据集。支持 `--dataset_root` 和本地 `--encoder` 路径。各任务串行运行，失败后继续并在最后报告。默认输出到 `outputs/source_comparisons/<dataset>/<method>/`，重名自动加后缀。每组包含 config_used.yaml、partition_summary.json、results.csv、summary.json 和 final.pt，权重文件用于最终评估，不能完整断点续训。整模型方法可能需要数 GB 主机内存与磁盘空间。
 
-使用 [SetFit/TREC-QC](https://huggingface.co/datasets/SetFit/TREC-QC) 的 label_coarse，训练 5452，测试 500。已有成对且哈希匹配的旧 Parquet 缓存优先。新下载改用 JSONL。比较时请核对所有运行的 dataset_source、类别计数和 partition_summary.json，避免混用缓存。支持 `--dataset_root`。输出在 outputs 下，含 config_used.yaml、partition_summary.json、results.csv、summary.json 和 final.pt。final.pt 仅保存最终模型及预测所需状态，不能用于完整断点续训。整模型方法和私有参数在 CPU 按客户端缓存，100 客户端时每套完整 Switch 权重约占 3 GB，总内存和磁盘需留余量。避免同时启动多组。
+默认预设为 `source`。旧参数选项 `--preset v2` 和 `--preset original` 仅影响专属参数，仍调用新版算法。复现历史实现请使用提交 `785cc12`。尤其注意旧 v2 会把 Fed-MoE 服务器内循环设为 10 次，成本显著增加。
 
-## 论文映射及不可直接比较之处
+## 公共设置
 
-- [DDOME，NeurIPS 2025，算法 1](https://proceedings.neurips.cc/paper_files/paper/2025/file/03bb44eceb94537ee2e2f00a8dca60b1-Paper-Conference.pdf)。默认外层 5 个独立 Switch，普通客户端按全量本地特征的累计分数选 2 个，联合训练两层排序网络和选中模型。按类别比例最远优先选 5 个锚客户端，每轮优先抽 2 个，固定一对一专家并单独监督排序器。仅对选择对应专家的客户端等权平均，排序器全参与者等权平均。冻结 TinyBERT 只提取特征，默认从 kallidavidson/TinyBERT_General_4L_312D 加载固定版本，也可用 `--encoder /path/to/bert` 指向兼容 BERT uncased 词表的本地 safetensors 目录。原文文本专家用预训练初始化，这里专家沿用项目从头训练。官方测试集整体视为一个未见客户端，先用无标签输入选子集，再逐样本选一个模型，因此存在测试输入间依赖。
-- [Fed-MoE，IJCAI 2025，算法 1、式 3–13](https://www.ijcai.org/proceedings/2025/0610.pdf)。每个客户端一个完整 Switch。服务器有主模型、3 个完整路由模型和独立 Switch 门控。按参与者真类概率与门控输出计算相关矩阵，行归一化更新专家，交叉熵与 0.001 倍门控熵更新门控及 α，再按列归一化回传完整模型。默认从训练划分中不重复抽出 128 条带标签样本，保留每人最低数量，客户端合计 5324 条。索引存于 public_indices。每轮 3 个公共批次，最后一批重算回传权重，移动系数 0.5，推理取 2 个路由模型。可调整 public_size、inner_steps、moving、infer_k。这些是 TREC 适配值。
-- [FedMoE-DA，式 5、8–11](https://arxiv.org/abs/2411.02115)。共享主干等权平均，路由器和分类头私有，逐层汇集参与客户端所有编号的专家，以路由权重行计算余弦，保留自身及前 P 名（含边界并列）并按温度归一化。P=5、I=5、温度 1。为适应部分参与，按客户端 ID 和层保存历史代理，首次参与用当前值，每 5 轮在聚合后刷新参与者代理。候选限当轮，单机模拟 P2P。
-- [FedVLA-EDA，式 7–9、算法 2](https://arxiv.org/abs/2508.02190)。只迁移 EDA。输入嵌入、投影与分类头本地保留。每个稀疏块按激活次数向量的余弦矩阵行和归一化，权重作用于整个块，包括注意力、路由及专家。无路由统计的稠密块、相对位置偏置和最终归一化等权平均。保留项目 Top-1，不包含机器人双门控和动作模块。
-- [SOMFed，FGCS 2025](https://doi.org/10.1016/j.future.2025.107798)。**仅为探索性适配 somfed_adapted，不能作为原版复现报告。** 出版页可核实 DE、MC、MASS、余弦阈值 0.6、按预任务准确率差距做贝叶斯优化及动态样本选择。未取得 CLA 公式与全部异步规则。本实现同步模拟活跃节点，按整模型余弦阈值筛选后等权平均，供各节点下次训练。共同初始化可能使候选全部过阈值。评估用户在聚合前的本轮模型中选专家，使用 128 条去标签训练输入做集中校准，随机词向量求和后聚为 4 类。冻结各模型表示，用原序与逆序判别代替图像预任务，以高斯过程搜索岭回归强度与训练样本比例，最大化前两名准确率差。动态样本比例仅近似 CLA。按簇选择专家后拟合线性门控。少于 4 条的簇回退首个候选。没有复现异步延迟和掉队节点。
+启动器不覆盖 base.py 的模型、划分、客户端优化器和训练参数。当前两套文本预设均为 SwitchSmall8，随机初始化，dim=128，6 层，第 2、4、6 层各 8 个内部专家，Top-1，aux=0.01，最大长度 64。100 个客户端，每轮 10 个，Dirichlet α=0.1，每人至少 5 条，seed=77，E=1，bs=20，AdamW，lr=0.0003，weight_decay=0.01，lr_decay=0.999。原循环包含 0 和 T，T=500 共更新 501 次。图中若使用 200 抽 20，请先核对旧实验配置。单独入口支持 base.py 原有命令行参数。
 
-FedMoE-DA 和 FedVLA-EDA 的官方测试指标是本轮参与者的预测概率均值，不下发私有参数均值，也不等于个性化客户端准确率。多模型评估、预训练编码器、公共数据和锚采样会改变预算或数据条件。论文需分列说明。原项目的 server_lr 和 shared_server_lr 不控制这些基线。
+TREC-6 用 SetFit/TREC-QC 的 label_coarse，5452/500。SUBJ 用 SetFit/subj 的 label，8000/2000。两者优先使用完整、通过哈希检查的旧 Parquet 缓存，否则下载 JSONL。比较时核对 dataset_source、partition_summary.json、样本量及实际优化器。训练预算有下述区别，尤其是公共数据、外层整模型数量、锚采样、预训练编码器和测试时集成。
 
-离线检查可执行 `python -m pytest -q tests/test_trec_baselines.py`。
+## 两个源码移植
+
+### Fed-MoE
+
+依据 [作者 SENT140 目录](https://github.com/FancyAI-SCNU/FedMoE_IJCAI_2025/tree/26a979d5751991b6559de09847f48f3233e2a92d/fed_moe_sent140) 中 fedmoe.py、train.py、moe_bert.py、utils.py，实现在 algorithms/fedmoe_sent140.py。[IJCAI 论文](https://www.ijcai.org/proceedings/2025/0610.pdf)与代码有差异，默认采用文本脚本的可运行适配。
+
+- 每个客户端仍是完整 Switch。服务器用 3 个完整路由专家、外层门控及固定参数的噪声网络。外层每样本选 1 个专家，独立于内部 token 路由。文本脚本默认 nme=0，沿用这一选项。可加 `--main_expert 1` 启用主专家和可学习 α。
+- 只从客户端训练划分中预留 128 条样本，尽量按类别均衡并保持每人至少 5 条。索引和计数写入 public_indices、public_counts。TREC-6 客户端共 5324 条，SUBJ 共 7872 条。上游相关性探测使用 Xtest 的子集，这里探测与服务器训练共用预留训练样本，不使用测试标签。
+- 在全部预留样本上按固定顺序收集真类置信度 P 和确定性稀疏门控 G。按 GᵀP 的行 softmax 更新路由专家，移动系数 0.1。可选主专家用参与者等权平均。训练后重新探测整个预留集，按列 softmax 回传。开启主专家时再拼入 1−α 并做第二次列 softmax。按源码直接覆盖所选客户端，不追加论文式 13 的本地残差。
+- 每轮默认 1 次服务器迭代，每次 2 个服务器 epoch。使用 SGD 动量 0.9，专家学习率取公共初始 lr，门控为其 10 倍，可选 α 为 1e-5。使用带噪 Top-k 和逐批探索，损失包含分类、负载变异系数、类别熵和 L2。上游 K=1 时硬选中的权重恒为 1，门控学习主要依赖预计负载损失。服务器专属优化器不改变客户端公共优化器。
+- 上游文本入口默认关闭主专家，但回传函数仍访问主专家且固定遍历 5 人。此处关闭时仅同步路由专家，开启时按实际人数等权更新主专家，回传覆盖所有参与者。支持动态文本长度和空路由，不使用固定 64 的形状判断。保留共同初始化，替换上游 BERT 为本项目 Switch。summary.json 记录双向权重、公共样本数、探索率及末批服务器损失。
+
+### FedVLA-EDA
+
+依据 [civilizaa/FedVLA 的第三方 NumPy 实现](https://github.com/civilizaa/FedVLA/blob/c1245e7a6cdf8649591dd9145a40bf694e4c0bd8/fedvla_scaffold/fl_core.py) 和 [论文式 7–9](https://arxiv.org/abs/2508.02190)。只移植 EDA，保留本项目 Switch 路由，不启用机器人双门控或动作模块。trec_baselines.py 中 eda_weights 接收客户端×稀疏层×专家的计数，双精度计算每层余弦矩阵及归一化行和，aggregate_trunk 用模型精度做加权收缩。相应块的注意力、归一化、路由和专家共享该层权重。无计数的稠密块、相对位置偏置和最终归一化等权平均。整层全零时使用均匀权重以避免清零。词嵌入、投影、分类头保留在本地。日志 layer_weights 的列顺序与 selected_clients 相同。
+
+## 其余三项公式核对
+
+- [DDOME，算法 1 和第 4 节](https://proceedings.neurips.cc/paper_files/paper/2025/file/03bb44eceb94537ee2e2f00a8dca60b1-Paper-Conference.pdf)。ranked_subset 对每个样本先 softmax，再累计选 Top-K。普通客户端按完整分布中相应权重加权专家输出，不在子集内重归一化。锚客户端分别对任务和固定专家编号使用交叉熵。排序器在参与者间等权平均，专家仅对选中者平均。测试先对无标签测试输入整体选子集，再逐样本选最高分专家。差异在于采用本项目随机初始化 Switch 而非预训练文本专家，保留内部负载损失。冻结 TinyBERT 提取特征。按类别比例最远优先选 5 个锚客户端，默认每轮抽 2 个锚，普通客户端选 2 个外层专家。官方测试集视为一个未见客户端。
+- [FedMoE-DA，算法 1 和式 5、8–11](https://arxiv.org/abs/2411.02115)。主干等权平均，层内跨编号路由行余弦，按第 P+1 大值设阈值，含自身与边界并列，温度 softmax 后同步混合专家。默认 P=5、τ=1、I=5。原文全参与并使用历史矩阵。部分参与下只用本轮候选，按客户端与层保存代理，首次参与用当轮代理，定期在聚合后刷新，可能超过 5 轮未刷新。日志记录 max_proxy_age。显式 refresh=1 时使用当轮代理。路由与分类头本地保存。单机模拟 P2P。
+- [SOMFed，出版页](https://doi.org/10.1016/j.future.2025.107798)。公开方法说明支持按整模型余弦选择同伴、聚类、选择代理任务准确率最高的专家、按准确率差距做贝叶斯优化及动态样本选择。无法逐式核实 CLA 和完整异步协议。保留 somfed_adapted 名称。当前同步模拟，阈值 0.6，使用聚合前候选模型和 256 条无标签训练输入，TREC-6 聚 6 类，SUBJ 聚 2 类。使用随机词向量、原序/逆序判别、岭回归探针和高斯过程选样本比例与正则系数。少于 4 条的簇改用全体校准样本的代理任务选专家，避免按客户端顺序选择。此回退为工程处理。不能作为原版 CLA 的严格复现。
+
+FedMoE-DA 与 FedVLA-EDA 在统一测试集上平均当轮参与者的预测概率。这是全局集成评估，与原生个性化指标不同。对所有方法均不以测试准确率决定训练参数。
+
+## 检查
+
+```bash
+python -m pytest -q tests/test_trec_baselines.py tests/test_language_tasks.py tests/test_algorithm_config.py
+```

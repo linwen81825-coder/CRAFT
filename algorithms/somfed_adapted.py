@@ -121,11 +121,19 @@ class SOMFedAdapted:
                                        for x in self.views.split(self.cfg.server_eval_bs)]))
         features = F.normalize(torch.stack(features), dim=-1)
         targets = torch.zeros_like(self.groups)
+        fallback = None
         if len(active) > 1:
             for i in range(self.cfg.clusters):
                 mask = self.groups == i
                 if mask.sum() >= 4:
                     targets[mask] = assess(features[:, mask.repeat(2)])
+                elif mask.any():
+                    # Tiny clusters cannot support a split. Use the pooled unlabeled
+                    # pretext task rather than assigning the first client by position.
+                    if fallback is None:
+                        fallback = assess(features)
+                    targets[mask] = fallback
+        stats['pooled_fallback'] = fallback
         stats['selected_per_expert'] = torch.bincount(targets, minlength=len(active)).tolist()
         stats['cluster_sizes'] = torch.bincount(self.groups, minlength=self.cfg.clusters).tolist()
         # Fit a linear gate to cluster-to-expert assignments, without task labels.

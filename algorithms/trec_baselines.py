@@ -1,4 +1,4 @@
-"""TREC-6 comparison methods. See TREC6.md for protocol differences."""
+"""TREC-6 and SUBJ comparison methods. See TREC6.md for protocol differences."""
 import copy
 from pathlib import Path
 
@@ -8,6 +8,7 @@ from torch import nn
 from torch.nn import functional as F
 
 import base
+from fedmoe_sent140 import FedMoE
 from somfed_adapted import SOMFedAdapted
 
 
@@ -21,10 +22,21 @@ def mix(values, weights):
     return (weights @ matrix.flatten(1)).reshape(*weights.shape[:-1], *matrix.shape[1:])
 
 
-def eda_weights(counts):
-    unit = F.normalize(counts.float(), dim=1)
-    scores = (unit @ unit.T).sum(1)
-    return scores / scores.sum() if scores.sum() > 0 else torch.full_like(scores, 1 / len(scores))
+def eda_weights(counts, eps=1e-12):
+    """PyTorch equivalent of civilizaa/FedVLA fl_core.py, N x L x K -> L x N."""
+    if counts.ndim == 2:
+        return eda_weights(counts[:, None, :], eps)[0].float()
+    values = counts.to(torch.float64)
+    unit = F.normalize(values, dim=2, eps=eps)
+    totals = torch.einsum('nlk,mlk->lnm', unit, unit).sum(dim=2)
+    denom = totals.sum(dim=1, keepdim=True)
+    # A layer without observations must not erase all trunk weights.
+    return torch.where(denom > 0, totals / denom.clamp_min(eps), 1 / len(values))
+
+
+def aggregate_trunk(values, weights):
+    stacked = torch.stack(values)
+    return torch.tensordot(weights.to(stacked), stacked, dims=([0], [0]))
 
 
 def proxy_weights(proxies, peers, temperature):
@@ -75,9 +87,10 @@ class FedVLAEDA(PrivateState):
         uploads = res['models']
         self.active = list(uploads)
         device = self.cfg.device
-        by_block = {i: eda_weights(torch.tensor([res['expert_token_counts'][c][i]
-                                                for c in uploads], device=device))
-                    for i in self.cfg.moe_layers}
+        layers = list(self.cfg.moe_layers)
+        counts = torch.tensor([[res['expert_token_counts'][c][i] for i in layers]
+                               for c in uploads], device=device)
+        by_block = dict(zip(layers, eda_weights(counts), strict=True))
         res['method_stats'] = {'layer_weights': {i: w.tolist() for i, w in by_block.items()}}
         uniform = torch.full((len(uploads),), 1 / len(uploads), device=device)
         for c, state in uploads.items():
@@ -87,13 +100,14 @@ class FedVLAEDA(PrivateState):
                 continue
             # Dense blocks have no selection vector.
             block = int(k.split('.')[1]) if k.startswith('blocks.') else None
-            target.copy_(mix([s[k] for s in uploads.values()], by_block.get(block, uniform)))
+            target.copy_(aggregate_trunk([s[k] for s in uploads.values()], by_block.get(block, uniform)))
 
 
 class FedMoEDA(PrivateState):
     def __init__(self, cfg, model, data):
         super().__init__(cfg, model, data)
         self.proxies = {}
+        self.refreshed = {}
         self.round = 0
 
     def private(self, key):
@@ -116,7 +130,9 @@ class FedMoEDA(PrivateState):
             weights = proxy_weights(torch.cat(rows), self.cfg.peers, self.cfg.temperature)
             ids = torch.arange(n*e, device=weights.device) % e
             cross = ids[:, None] != ids[None, :]
+            ages = [self.round - self.refreshed.get((c, layer), self.round) for c in uploads]
             stats[f'layer_{layer}'] = {
+                'max_proxy_age': max(ages) if self.cfg.refresh > 1 else 0,
                 'cross_index_mass': float(weights[cross].sum()/len(ids)),
                 'self_mass': float(weights.diag().mean()),
                 'entropy': float(torch.special.entr(weights).sum(1).mean())}
@@ -124,6 +140,7 @@ class FedMoEDA(PrivateState):
                 for cid, w in zip(uploads, current):
                     if self.round % self.cfg.refresh == 0 or (cid, layer) not in self.proxies:
                         self.proxies[cid, layer] = w.cpu().clone()
+                        self.refreshed[cid, layer] = self.round
             for suffix in server.model.blocks[layer].ffn.experts[0].state_dict():
                 keys = [f'{prefix}experts.{i}.{suffix}' for i in range(e)]
                 mixed = mix([s[k] for s in states for k in keys], weights)
@@ -147,7 +164,21 @@ def reserve(cfg, data):
     pool = [int(i) for ids in split.values() for i in rng.permutation(ids)[cfg.min_samples:]]
     if not 0 < cfg.public_size <= len(pool):
         raise ValueError(f'public_size must be in [1,{len(pool)}]')
-    public = sorted(map(int, rng.choice(pool, cfg.public_size, replace=False)))
+    # Generalize SENT140's balanced positive/negative pool to multiple classes.
+    # Draw only from eligible training IDs, redistributing any unmet class quota.
+    labels = np.asarray(data['train'].labels)
+    buckets = [[] for _ in range(cfg.num_classes)]
+    for idx in rng.permutation(pool):
+        buckets[int(labels[idx])].append(int(idx))
+    public = []
+    while len(public) < cfg.public_size:
+        for label in rng.permutation(cfg.num_classes):
+            if buckets[label]:
+                public.append(buckets[label].pop())
+                if len(public) == cfg.public_size:
+                    break
+    public.sort()
+    cfg.public_counts = np.bincount(labels[public], minlength=cfg.num_classes).tolist()
     excluded = set(public)
     for c, ids in split.items():
         split[c] = [int(i) for i in ids if i not in excluded]
@@ -155,98 +186,6 @@ def reserve(cfg, data):
     cfg.data_train = sum(map(len, split.values()))
     cfg.sample_weights = base.cal_sample_weights(cfg, data)
     return torch.utils.data.Subset(data['train'], public)
-
-
-class FedMoE(PrivateState):
-    """IJCAI 2025 Alg. 1. Each expert, including the main expert, is a full model."""
-    def private(self, key):
-        return True
-
-    def __init__(self, cfg, model, data):
-        super().__init__(cfg, model, data)
-        self.public = reserve(cfg, data)
-        self.bank = [model.eval()] + [copy.deepcopy(model) for _ in range(cfg.routed)]
-        self.gate = base.SwitchSmall8(cfg)
-        self.gate.head = nn.Linear(cfg.dim, cfg.routed)
-        self.gate.to(cfg.device)
-        self.alpha = nn.Parameter(torch.tensor(.5, device=cfg.device))
-        self.opt = torch.optim.AdamW([*self.gate.parameters(), self.alpha],
-                                     lr=cfg.gate_lr, weight_decay=0.)
-        self.probe = copy.deepcopy(model).eval()
-
-    def checkpoint(self):
-        return dict(bank=[m.state_dict() for m in self.bank],
-                    gate=self.gate.state_dict(), alpha=self.alpha.detach(), clients=self.clients)
-
-    def combine(self, x, q, inference=False):
-        with torch.no_grad():
-            p = torch.stack([m(x).softmax(-1) for m in self.bank], 1)
-        if inference:
-            values, ids = q.topk(self.cfg.infer_k)
-            q = torch.zeros_like(q).scatter(1, ids, values.softmax(1))
-        pred = (1-self.alpha)*p[:, 0] + self.alpha*(q.unsqueeze(-1)*p[:, 1:]).sum(1)
-        return pred.clamp_min(1e-12).log()
-
-    def predict(self, x):
-        self.gate.eval()
-        return self.combine(x, self.gate(x).softmax(1), True)
-
-    @torch.no_grad()
-    def update_bank(self, uploads, correlation):
-        weights = torch.cat([correlation.new_full((1, len(uploads)), 1/len(uploads)),
-                             correlation.softmax(1)])
-        states = [m.state_dict() for m in self.bank]
-        for k in states[0]:
-            updates = mix([s[k] for s in uploads.values()], weights)
-            for state, update in zip(states, updates):
-                state[k].lerp_(update, self.cfg.moving)
-
-    @torch.no_grad()
-    def sync(self, uploads, correlation):
-        weights = torch.cat([(1-self.alpha).expand(1, len(uploads)),
-                             self.alpha*correlation]).softmax(0).T
-        states = [m.state_dict() for m in self.bank]
-        for k in states[0]:
-            updates = mix([s[k] for s in states], weights)
-            for state, update in zip(uploads.values(), updates):
-                state[k].lerp_(update, 1-self.cfg.moving)
-        for c, s in uploads.items():
-            self.clients[c] = snapshot(s)
-
-    def aggregate(self, server, res):
-        uploads = res['models']
-        loader = base.init_data_loader(self.cfg, self.public)
-        it = iter(loader)
-        for _ in range(self.cfg.inner_steps):
-            batch = next(it, None)
-            if batch is None:
-                it = iter(loader)
-                batch = next(it)
-            x, y = base.move_batch_to_device(batch, self.cfg.device)
-            self.gate.train()
-            with torch.no_grad():
-                scores = []
-                for state in uploads.values():
-                    self.probe.load_state_dict(state)
-                    scores.append(self.probe(x).softmax(1).gather(1, y[:, None]))
-                confidence = torch.cat(scores, 1)
-            q = self.gate(x).softmax(1)
-            self.update_bank(uploads, q.detach().T @ confidence)
-            entropy = -(q*q.clamp_min(1e-12).log()).sum(1).mean()
-            loss = F.nll_loss(self.combine(x, q), y) + .001*entropy
-            self.opt.zero_grad()
-            loss.backward()
-            self.opt.step()
-            with torch.no_grad():
-                self.alpha.clamp_(0, 1)
-        self.gate.eval()
-        with torch.no_grad():
-            corr = self.gate(x).softmax(1).T @ confidence
-            self.sync(uploads, corr)
-            res['method_stats'] = {
-                'alpha': float(self.alpha),
-                'client_weight_entropy': float(torch.special.entr(corr.softmax(1)).sum(1).mean()),
-                'gate_entropy': float(entropy.detach())}
 
 
 def anchor_map(cfg, data):
@@ -261,6 +200,11 @@ def anchor_map(cfg, data):
         distance[chosen] = -1
         chosen.append(int(distance.argmax()))
     return {c: i for i, c in enumerate(chosen)}
+
+
+def ranked_subset(logits, k):
+    """Algorithm 1 sums example probabilities, not logits, before client selection."""
+    return logits.softmax(1).sum(0).topk(k).indices
 
 
 class DDOME:
@@ -294,7 +238,7 @@ class DDOME:
     def predict(self, x):
         # Treat the whole official test split as one unseen client, independent of batch size.
         if self.test_ids is None:
-            self.test_ids = self.rank(self.test_features).softmax(1).sum(0).topk(self.cfg.subset).indices
+            self.test_ids = ranked_subset(self.rank(self.test_features), self.cfg.subset)
             self.offset = 0
         z = self.test_features[self.offset:self.offset+len(x)]
         self.offset += len(x)
@@ -352,7 +296,7 @@ class DDOMEClients(base.Clients):
             anchor = a.anchors.get(cid)
             with torch.no_grad():
                 ids = ([anchor] if anchor is not None else
-                       rank(features).softmax(1).sum(0).topk(cfg.subset).indices.tolist())
+                       ranked_subset(rank(features), cfg.subset).tolist())
             experts = [copy.deepcopy(a.bank[j]).train() for j in ids]
             for m in experts:
                 base.enable_dispatch_counting(m, True)
@@ -409,11 +353,14 @@ def options(parser):
     parser.add_argument('--temperature', type=float, default=1.)
     parser.add_argument('--refresh', type=int, default=5)
     parser.add_argument('--public_size', type=int, default=128)
-    parser.add_argument('--moving', type=float, default=.5)
+    parser.add_argument('--moving', type=float, default=.1)
     parser.add_argument('--routed', type=int, default=3)
-    parser.add_argument('--infer_k', type=int, default=2)
-    parser.add_argument('--inner_steps', type=int, default=3)
-    parser.add_argument('--gate_lr', type=float, default=.0003)
+    parser.add_argument('--infer_k', type=int, default=1)
+    parser.add_argument('--inner_steps', type=int, default=1)
+    parser.add_argument('--gate_lr', type=float, help='default: 10 times client base LR')
+    parser.add_argument('--server_epochs', type=int, default=2)
+    parser.add_argument('--main_expert', type=int, choices=[0, 1], default=0)
+    parser.add_argument('--gate_entropy', type=float, default=.1)
     parser.add_argument('--outer', type=int, default=5)
     parser.add_argument('--subset', type=int, default=2)
     parser.add_argument('--anchor_count', type=int, default=2)
@@ -428,8 +375,10 @@ def main():
     if cfg.method == 'fedmoe_da' and (cfg.temperature <= 0 or cfg.peers < 0 or cfg.refresh < 1):
         raise ValueError('Invalid temperature, peers or refresh')
     if cfg.method == 'fed_moe' and not (0 < cfg.moving < 1 and 1 <= cfg.infer_k <= cfg.routed
-                                        and cfg.inner_steps >= 1 and cfg.gate_lr > 0):
-        raise ValueError('Invalid moving, infer_k, routed, inner_steps or gate_lr')
+                                        and cfg.inner_steps >= 1 and cfg.server_epochs > 0
+                                        and cfg.gate_entropy >= 0 and (cfg.get('gate_lr') is None
+                                                                      or cfg.gate_lr > 0)):
+        raise ValueError('Invalid Fed-MoE options')
     if cfg.method == 'ddome' and not (1 <= cfg.subset <= cfg.outer < cfg.m
                                       and 0 < cfg.anchor_count <= cfg.outer):
         raise ValueError('Require 1 <= subset <= outer < m and 1 <= anchor_count <= outer')
@@ -439,7 +388,14 @@ def main():
     base.select_device(cfg)
     data = base.init_dataset(cfg)
     method = METHODS[cfg.method]
-    server = base.Server(cfg, lambda c, model: method(c, model, data))
+    # Reserve after the common partition, before saving the effective config.
+    if method is FedMoE:
+        if cfg.get('gate_lr') is None:
+            cfg.gate_lr = 10 * cfg.lr
+        inputs = reserve(cfg, data)
+    else:
+        inputs = data
+    server = base.Server(cfg, lambda c, model: method(c, model, inputs))
     if method is DDOME:
         clients = DDOMEClients(cfg, data, server.algorithm)
         server.select_clients = server.algorithm.select
