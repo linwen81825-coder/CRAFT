@@ -20,11 +20,30 @@ def global_dmr(module, inputs, out):
 
 
 class UBSMoE(Port):
-    options = {"ub_momentum": (0.5, 0.0, 1.0), "ub_pseudo": (1.0, 0.0, 10.0)}
+    mechanism_options = {
+        "ub_sample_power": (1.0, 0.0, 4.0),
+        "ub_usage_power": (1.0, 0.0, 4.0),
+        "ub_route_strength": (1.0, 0.0, 4.0),
+    }
+    options = {
+        "ub_momentum": (0.5, 0.0, 1.0),
+        "ub_pseudo": (1.0, 0.0, 10.0),
+        **mechanism_options,
+    }
     adapters = True
 
     def __init__(self, cfg, model):
+        if cfg.port_variant == "architecture":
+            for key, (default, _, _) in self.mechanism_options.items():
+                if cfg.get(key, default) != default:
+                    raise ValueError(f"{key} applies only to ub_smoe mechanism")
+            self.options = {
+                k: v for k, v in self.options.items() if k not in self.mechanism_options
+            }
         super().__init__(cfg, model)
+        self.alpha = cfg.get("ub_sample_power", 1.0)
+        self.beta = cfg.get("ub_usage_power", 1.0)
+        self.strength = cfg.get("ub_route_strength", 1.0)
         # Non-persistent in mechanism mode: feedback is optimizer state.
         for m in model.moe_layers():
             self.install(m)
@@ -34,7 +53,8 @@ class UBSMoE(Port):
             "phi", m.router.weight.new_zeros(m.num_experts), persistent=self.arch
         )
         m.router.k = m.top_k
-        m.router.register_forward_hook(global_dmr)
+        if self.strength > 0:
+            m.router.register_forward_hook(global_dmr)
 
     def prepare_round(self, model):
         super().prepare_round(model)
@@ -59,15 +79,30 @@ class UBSMoE(Port):
             if k in self.pseudo and p.grad is None:
                 p.grad = self.pseudo[k] * self.cfg.ub_pseudo
 
+    def expert_weights(self, u, k):
+        # Retain the original arithmetic at the default setting.
+        sample = self.sample[:, None]
+        if self.alpha == self.beta == 1.0:
+            raw = sample * u / k
+            return torch.where(raw.sum(0) > 0, normalize(raw), sample)
+
+        # Powers of relative sample sizes give the same normalized weights.
+        # beta=0 includes idle clients. Never rely on a library's 0**0 rule.
+        prior = sample
+        if self.alpha != 1:
+            prior = normalize((sample / sample.max()).pow(self.alpha))
+        if self.beta == 0:
+            return prior.expand_as(u)
+        raw = prior * (u / k).pow(self.beta)
+        total = raw.sum(0)
+        return torch.where(total > 0, raw / total.masked_fill(total == 0, 1), prior)
+
     def prepare_weights(self, res):
         k = self.cfg.top_k
         for n in self.names:
             counts = self.stack(n, "counts")
             u = counts * k / counts.sum(1, keepdim=True).clamp_min(1)
-            raw = self.sample[:, None] * u / k
-            self.expert_w[n] = torch.where(
-                raw.sum(0) > 0, normalize(raw), self.sample[:, None]
-            )
+            self.expert_w[n] = self.expert_weights(u, k)
             usage = self.sample @ u
             target = torch.where(
                 usage > 0,
@@ -75,7 +110,11 @@ class UBSMoE(Port):
                 0.05,
             )
             self.phi[n].lerp_(target, 1 - self.cfg.ub_momentum).clamp_(-1, 1)
-            self.server_layers[n].router.phi.copy_(self.phi[n])
+            # Scale only the logit correction, never the EMA state itself.
+            self.server_layers[n].router.phi.copy_(self.phi[n] * self.strength)
+        if not self.arch and self.cfg.ub_pseudo == 0:
+            self.pseudo = {}
+            return
         self.pseudo = {k: self.state[k].clone() for k in self.groups}
 
     def after_merge(self, res):
