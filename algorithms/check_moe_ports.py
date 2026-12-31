@@ -87,8 +87,17 @@ def check(method, variant, ds, root):
     dataset = dict(
         train=[sample(i) for i in range(20)],
         server_test=[sample(i) for i in range(5)],
-        split_dict={"train": {i: list(range(i * 5, i * 5 + 5)) for i in range(4)}},
+        split_dict={
+            "train": {
+                0: [0, 1],
+                1: [2, 3, 4, 5],
+                2: list(range(6, 12)),
+                3: list(range(12, 20)),
+            }
+        },
     )
+    cfg.data_train = 20
+    cfg.sample_weights = base.cal_sample_weights(cfg, dataset)
     clients = base.Clients(cfg, dataset)
     clients.local_policy = server.algorithm.local_policy
 
@@ -102,6 +111,15 @@ def check(method, variant, ds, root):
     base.FL_train(cfg, server, clients, dataset)
     assert any(not torch.equal(v, server.state[k]) for k, v in old.items()), name
     assert all(torch.isfinite(p).all() for p in server.state.values())
+    if method is not ExpertSemanticBias:
+        policy = server.algorithm
+        torch.testing.assert_close(policy.shared_weights("head.weight"), policy.sample)
+        assert not torch.allclose(policy.sample, policy.uniform)
+        if variant == "architecture" and method in (UBSMoE, FedWeave, FedTAR):
+            assert any(
+                ".base.weight" in k and not torch.equal(v, server.state[k])
+                for k, v in old.items()
+            )
     result = json.loads((Path(cfg.dir_res) / "summary.json").read_text())
     rounds = result["round_results"]
     assert [r["round_id"] for r in rounds] == [1, 2]
@@ -139,8 +157,45 @@ def math_checks():
                 assert cfg[k] == v, (ds, k, cfg[k])
 
 
+def control_checks():
+    from types import SimpleNamespace
+    from moe_ports import Control
+
+    cfg = base.load_cfg(argparse.Namespace(dataset="trec6"), "control")
+    cfg.update(
+        dict(
+            dim=16,
+            embedding_dim=16,
+            vocab_size=128,
+            depth=2,
+            moe_layers=[1],
+            port_variant="ss",
+            sample_weights=[0.1, 0.6, 0.3],
+            data_train=100,
+        )
+    )
+    for mode in ("ss", "uu", "su", "us"):
+        cfg.control = mode
+        model = base.SwitchSmall8(cfg)
+        a = Control(cfg, model)
+        a.prepare_round(model)
+        old = {k: p.clone() for k, p in model.state_dict().items()}
+        res = {
+            "models": {
+                i: {k: v + offset for k, v in old.items()}
+                for i, offset in [(2, 4.0), (0, 0.0)]
+            },
+            "port_stats": {0: {}, 2: {}},
+        }
+        a.aggregate(SimpleNamespace(model=model), res)
+        for key, val in model.state_dict().items():
+            ch = mode[int(".experts." in key)]
+            torch.testing.assert_close(val, old[key] + (3.0 if ch == "s" else 2.0))
+
+
 if __name__ == "__main__":
     torch.set_num_threads(1)
+    control_checks()
     math_checks()
     with tempfile.TemporaryDirectory() as root:
         for ds in ("subj", "cifar10"):

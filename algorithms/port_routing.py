@@ -20,10 +20,19 @@ def global_dmr(module, inputs, out):
 
 
 class UBSMoE(Port):
+    options = {"ub_momentum": (0.5, 0.0, 1.0), "ub_pseudo": (1.0, 0.0, 10.0)}
     adapters = True
 
-    def adapt(self, n, m):
-        m.router.register_buffer("phi", m.router.weight.new_zeros(m.num_experts))
+    def __init__(self, cfg, model):
+        super().__init__(cfg, model)
+        # Non-persistent in mechanism mode: feedback is optimizer state.
+        for m in model.moe_layers():
+            self.install(m)
+
+    def install(self, m):
+        m.router.register_buffer(
+            "phi", m.router.weight.new_zeros(m.num_experts), persistent=self.arch
+        )
         m.router.k = m.top_k
         m.router.register_forward_hook(global_dmr)
 
@@ -35,14 +44,6 @@ class UBSMoE(Port):
                 n: m.router.weight.new_zeros(m.num_experts)
                 for n, m in self.server_layers.items()
             }
-
-    def setup(self, n, m):
-        if not self.arch:
-            self.handles.append(
-                m.router.register_forward_hook(
-                    lambda module, inputs, out: modulate(self.phi[n], m.top_k, out)
-                )
-            )
 
     @torch.no_grad()
     def observe(self, n, x, scores, rows):
@@ -56,7 +57,7 @@ class UBSMoE(Port):
         # All clients share K, so sqrt(K_bar/K_i) = 1.
         for k, p in model.named_parameters():
             if k in self.pseudo and p.grad is None:
-                p.grad = self.pseudo[k].clone()
+                p.grad = self.pseudo[k] * self.cfg.ub_pseudo
 
     def prepare_weights(self, res):
         k = self.cfg.top_k
@@ -73,9 +74,8 @@ class UBSMoE(Port):
                 torch.tanh((k / len(usage)) / usage.clamp_min(1e-9) - 1),
                 0.05,
             )
-            self.phi[n].lerp_(target, 0.5).clamp_(-1, 1)
-            if self.arch:
-                self.server_layers[n].router.phi.copy_(self.phi[n])
+            self.phi[n].lerp_(target, 1 - self.cfg.ub_momentum).clamp_(-1, 1)
+            self.server_layers[n].router.phi.copy_(self.phi[n])
         self.pseudo = {k: self.state[k].clone() for k in self.groups}
 
     def after_merge(self, res):
@@ -92,6 +92,7 @@ class PrototypeRouter(nn.Linear):
 
 
 class FedWeave(Port):
+    options = {"weave_ce": (0.1, 0.0, 10.0), "weave_momentum": (0.5, 0.0, 1.0)}
     adapters = True
 
     def adapt(self, n, m):
@@ -112,27 +113,34 @@ class FedWeave(Port):
             }
 
     def route(self, name, module, inputs, output):
-        # One local optimization bucket per prototype. Restrict expert training to the
-        # assigned bucket, while training the unmasked router by cross entropy.
+        # Online spherical clustering provides targets, not forced dispatches.
         x = F.normalize(inputs[0].detach().flatten(0, 1), dim=-1)
         ids = (x @ self.proto[name].T).argmax(1)
         scores = output.flatten(0, 1)
-        self.losses.append(0.1 * F.cross_entropy(scores, ids) / len(self.names))
+        self.losses.append(
+            self.cfg.weave_ce * F.cross_entropy(scores, ids) / len(self.names)
+        )
         self.add(name, "sums", torch.zeros_like(self.proto[name]).index_add_(0, ids, x))
-        self.add(name, "count", torch.bincount(ids, minlength=scores.shape[1]).float())
-        # Shift just enough to win Top-1, retaining the softmax task gradient.
-        with torch.no_grad():
-            shift = scores.amax(1, keepdim=True) - scores.gather(1, ids[:, None]) + 1e-4
-        return scores.scatter_add(1, ids[:, None], shift).view_as(output)
-
-    def shared_weights(self, k):
-        return self.sample if ".router." in k else self.uniform
+        self.add(
+            name, "assigned", torch.bincount(ids, minlength=scores.shape[1]).float()
+        )
+        # Train and evaluate with the same router. Weight experts by real traffic.
+        chosen = scores.detach().softmax(-1).topk(self.cfg.top_k).indices
+        self.add(
+            name,
+            "count",
+            torch.bincount(chosen.flatten(), minlength=scores.shape[1]).float(),
+        )
 
     def prepare_weights(self, res):
         for n in self.names:
             count = self.stack(n, "count")
             self.expert_w[n] = count / count.sum(0).clamp_min(1)
             observed = F.normalize(self.stack(n, "sums").sum(0), dim=1)
-            self.proto[n] = F.normalize(self.proto[n] + observed, dim=1)
+            updated = F.normalize(
+                torch.lerp(self.proto[n], observed, 1 - self.cfg.weave_momentum), dim=1
+            )
+            active = self.stack(n, "assigned").sum(0) > 0
+            self.proto[n] = torch.where(active[:, None], updated, self.proto[n])
             if self.arch:
                 self.server_layers[n].router.prototypes.copy_(self.proto[n])

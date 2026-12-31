@@ -28,68 +28,74 @@ def egca(signature):
     )
 
 
-class FedEMoE(Confidence):
+def evidence_router(module, inputs, output):
+    # base.MoEFFN subsequently applies softmax. log(alpha) yields alpha / sum(alpha).
+    return (1 + F.softplus(output)).log()
+
+
+class FedEMoE(Port):
+    options = {
+        "evidence_loss": (0.1, 0.0, 10.0),
+        "diversity_threshold": (0.5, 1e-6, 1.0),
+    }
+
+    def __init__(self, cfg, model):
+        super().__init__(cfg, model)
+        for layer in model.moe_layers():
+            layer.router.register_forward_hook(evidence_router)
+
     def adapt(self, n, m):
         for e in m.experts:
             e.evidence = nn.Linear(self.cfg.dim, self.cfg.num_classes).to(
                 m.router.weight
             )
 
-    def setup(self, n, m):
-        if self.arch:
-            if hasattr(self, "pool"):
-                m.experts.load_state_dict(self.pool[self.index % len(self.pool)][n])
-            for i, e in enumerate(m.experts):
-                self.handles.append(
-                    e.register_forward_hook(partial(self.expert_output, n, i))
-                )
+    def begin_client(self, model):
+        self.readout = model.head
+        super().begin_client(model)
 
-    @torch.no_grad()
+    def setup(self, n, m):
+        if self.arch and hasattr(self, "pool"):
+            m.experts.load_state_dict(self.pool[self.index % len(self.pool)][n])
+        for i, e in enumerate(m.experts):
+            self.handles.append(
+                e.register_forward_hook(partial(self.expert_output, n, i))
+            )
+
     def observe(self, n, x, scores, rows):
-        self.batch[n] = (scores.softmax(-1).topk(self.cfg.top_k).indices, rows)
+        idx = scores.softmax(-1).topk(self.cfg.top_k).indices
+        self.batch[n] = (idx, rows)
+        bins = idx * self.cfg.num_classes + self.labels[rows, None]
+        shape = (self.cfg.num_experts, self.cfg.num_classes)
+        self.add(
+            n,
+            "count",
+            torch.bincount(bins.flatten(), minlength=shape[0] * shape[1])
+            .view(shape)
+            .float(),
+        )
 
     def expert_output(self, n, i, expert, inputs, out):
         idx, rows = self.batch[n]
         labels = self.labels[rows[(idx == i).any(1)]]
-        alpha = 1 + F.softplus(expert.evidence(out))
+        # Same output width as the global classifier. Mechanism mode reuses
+        # its detached projection so supervision remains specific to this expert.
+        logits = (
+            expert.evidence(out)
+            if self.arch
+            else F.linear(out, self.readout.weight.detach(), self.readout.bias.detach())
+        )
+        alpha = 1 + F.softplus(logits)
         strength = alpha.sum(-1)
         selected = alpha.gather(1, labels[:, None]).squeeze(1)
         self.losses.append(
             (torch.digamma(strength) - torch.digamma(selected)).sum()
-            * 0.1
+            * self.cfg.evidence_loss
             / (len(rows) * self.cfg.top_k * len(self.names))
         )
-        self.add(
-            n,
-            "evidence",
-            F.one_hot(labels, self.cfg.num_classes).float().T
-            @ (selected.detach() - 1)
-            * F.one_hot(labels.new_tensor(i), self.cfg.num_experts)[:, None],
-        )
-
-    def penalty(self, local, anchor):
-        for n in self.names:
-            idx, rows = self.batch[n]
-            bins = idx * self.cfg.num_classes + self.labels[rows, None]
-            shape = (self.cfg.num_experts, self.cfg.num_classes)
-            self.add(
-                n,
-                "count",
-                torch.bincount(bins.flatten(), minlength=shape[0] * shape[1])
-                .view(shape)
-                .float(),
-            )
-            if not self.arch:
-                confidence = self.batch["confidence"][rows, None].expand_as(idx)
-                self.add(
-                    n,
-                    "evidence",
-                    confidence.new_zeros(shape)
-                    .view(-1)
-                    .scatter_add_(0, bins.flatten(), confidence.flatten())
-                    .view(shape),
-                )
-        return super().penalty(local, anchor)
+        evidence = out.new_zeros(self.cfg.num_experts, self.cfg.num_classes)
+        evidence[i].scatter_add_(0, labels, selected.detach() - 1)
+        self.add(n, "evidence", evidence)
 
     def prepare_weights(self, res):
         self.class_w = {}
@@ -118,7 +124,9 @@ class FedEMoE(Confidence):
             diversity = (
                 (1 - v @ v.T).triu(1).sum() * 2 / max(len(ids) * (len(ids) - 1), 1)
             )
-            fuse = torch.rand((), generator=self.rng).item() < float(diversity)
+            fuse = torch.rand((), generator=self.rng).item() < float(diversity) / (
+                2 * self.cfg.diversity_threshold
+            )
             bank = {}
             for n, m in self.server_layers.items():
                 feat, cls = egca(signatures[n][ids])
@@ -163,11 +171,17 @@ def fixed_residual(layer, inputs, out):
 
 
 class FedMoE(Confidence):
+    options = {"match_temperature": (0.1, 1e-6, 100.0), "gate_loss": (0.1, 0.0, 10.0)}
+
+    def __init__(self, cfg, model):
+        super().__init__(cfg, model)
+        self.targets = {}
+        self.return_w = {}
+
     def adapt(self, n, m):
         m.fixed = deepcopy(m.experts[0]).requires_grad_(False)
         m.mix = nn.Parameter(m.router.weight.new_tensor(0.0))
         m.register_forward_hook(fixed_residual)
-        self.return_w = {}
 
     def set_client_id(self, i):
         self.client_id = i
@@ -185,9 +199,14 @@ class FedMoE(Confidence):
             merge(t, [e.state_dict()[key] for e in m.experts], w, 1)
         m.experts = nn.ModuleList([compact] * m.num_experts)
 
-    @torch.no_grad()
     def observe(self, n, x, scores, rows):
-        gates = self.server_layers[n].router(x).softmax(-1)
+        if n in self.targets:
+            # Distill the server class-to-expert match locally; no public data split.
+            target = self.targets[n][self.labels[rows]]
+            ce = -(target * scores.log_softmax(-1)).sum(1)
+            self.losses.append(self.cfg.gate_loss * ce.mean() / len(self.names))
+        with torch.no_grad():
+            gates = self.server_layers[n].router(x).softmax(-1)
         self.add(
             n,
             "gate",
@@ -203,7 +222,7 @@ class FedMoE(Confidence):
         labels = F.one_hot(self.labels, self.cfg.num_classes).float()
         self.add(self.names[0], "conf", labels.T @ self.batch["confidence"])
         self.add(self.names[0], "samples", labels.sum(0))
-        return 0.0
+        return super().penalty(local, anchor)
 
     def prepare_weights(self, res):
         n0 = self.names[0]
@@ -213,10 +232,18 @@ class FedMoE(Confidence):
                 self.stack(n, "gate").sum(0)
                 / self.stack(n, "tokens").sum(0).clamp_min(1)[:, None]
             )
-            relevance = confidence @ gate
+            # Match only observed classes. Averaging avoids a preference for
+            # clients simply because they cover more classes.
+            seen = self.stack(n0, "samples") > 0
+            relevance = (confidence @ gate) / seen.sum(1, keepdim=True).clamp_min(1)
+            relevance = relevance / self.cfg.match_temperature
             self.expert_w[n] = relevance.softmax(0)
+            reverse = relevance.softmax(1)
+            # Unseen classes have zero target, hence zero auxiliary gradient.
+            self.targets[n] = normalize(confidence).T @ reverse
+            self.targets[n][~seen.any(0)] = 0
             if self.arch:
-                for i, w in zip(res["models"], relevance.softmax(1)):
+                for i, w in zip(res["models"], reverse):
                     self.return_w[i, n] = w.clone()
 
     def after_merge(self, res):
@@ -228,6 +255,6 @@ class FedMoE(Confidence):
                     merge(
                         t,
                         self.values(f"{n}.experts.0.{k}"),
-                        self.uniform,
+                        self.sample,
                         self.expert_step_size,
                     )

@@ -6,17 +6,17 @@ from functools import partial
 
 import torch
 from torch import nn
-from torch.nn import functional as F
+import math
 
 import base
 
 
 class LowRank(nn.Module):
-    """Preserve the initialized FFN at step zero. Only the base projection is frozen."""
+    """Preserve the initialized FFN at step zero. Train the random base jointly."""
 
     def __init__(self, linear, rank, fixed_a=False):
         super().__init__()
-        self.base = linear.requires_grad_(False)
+        self.base = linear
         self.A = nn.Linear(linear.in_features, rank, bias=False).requires_grad_(
             not fixed_a
         )
@@ -51,10 +51,22 @@ def merge(target, values, weights, step):
 class Port(base.Aggregator):
     adapters = False
     fixed_a = False
+    options = {}
 
     def __init__(self, cfg, model):
         super().__init__(cfg, model)
         self.arch = cfg.port_variant == "architecture"
+        for key, (default, low, high) in self.options.items():
+            v = cfg.get(key, default)
+            if (
+                not math.isfinite(v)
+                or not low <= v <= high
+                or (type(default) == int and type(v) != int)
+            ):
+                raise ValueError(
+                    f"{key} must be in [{low},{high}] with type {type(default).__name__}"
+                )
+            cfg[key] = v
         self.text = isinstance(model, base.SwitchSmall8)
         self.round = 0
         self.names = list(layers(model))
@@ -158,11 +170,23 @@ class Port(base.Aggregator):
         ids = list(res["models"])
         self.uploads = [res["models"][i] for i in ids]
         self.records = [res["port_stats"][i] for i in ids]
+        # Use the exact partition counts used by expert_fedavg, independent of local epochs.
+        sizes = self.cfg.get("sample_weights")
         self.size = torch.tensor(
-            [res["client_train_metrics"][i]["num_samples"] for i in ids],
+            [
+                (
+                    sizes[i]
+                    if sizes is not None
+                    else res["client_train_metrics"][i]["num_samples"]
+                )
+                for i in ids
+            ],
             device=self.device,
             dtype=torch.float32,
         )
+        # Preserve sample count scale for task-aware clustering.
+        if sizes is not None:
+            self.size *= float(self.cfg.get("data_train", 1))
         self.sample = normalize(self.size)
         self.uniform = torch.full_like(self.sample, 1 / len(ids))
         self.state = server.model.state_dict()
@@ -184,10 +208,28 @@ class Port(base.Aggregator):
         self.uploads = self.records = self.state = None
 
     def shared_weights(self, k):
-        return self.uniform
+        return self.sample
 
     def after_merge(self, res):
         pass
+
+
+class Control(Port):
+    """First character is shared weighting, second is expert weighting."""
+
+    def begin_client(self, model):
+        self.stats = {}
+        self.handles = []
+
+    def shared_weights(self, k):
+        return self.sample if self.cfg.control[0] == "s" else self.uniform
+
+    def prepare_weights(self, res):
+        w = self.sample if self.cfg.control[1] == "s" else self.uniform
+        self.expert_w = {
+            n: w[:, None].expand(-1, m.num_experts)
+            for n, m in self.server_layers.items()
+        }
 
 
 def main():
@@ -196,6 +238,7 @@ def main():
     from port_fedtar import FedTAR
 
     methods = dict(
+        control=Control,
         fedemoe=FedEMoE,
         ub_smoe=UBSMoE,
         fed_moe=FedMoE,
@@ -207,16 +250,40 @@ def main():
         allow_abbrev=False,
     )
     parser.add_argument("method", choices=methods)
-    parser.add_argument("variant", choices=["mechanism", "architecture"])
+    parser.add_argument(
+        "variant", choices=["mechanism", "architecture", "ss", "uu", "su", "us"]
+    )
+    for method in methods.values():
+        for key, (default, _, _) in method.options.items():
+            parser.add_argument(
+                "--" + key,
+                type=type(default),
+                help=f"{method.__name__}, default {default}",
+            )
     parser.add_argument("--port_rank", type=int, default=8)
     opts, rest = parser.parse_known_args()
+    control = opts.method == "control"
+    if control != (opts.variant in ("ss", "uu", "su", "us")):
+        parser.error(
+            "control requires ss/uu/su/us; other methods require mechanism/architecture"
+        )
+    method = methods[opts.method]
+    overrides = {
+        k: v
+        for k, v in vars(opts).items()
+        if k not in ("method", "variant", "port_rank") and v is not None
+    }
+    if overrides.keys() - method.options.keys():
+        parser.error("Option does not apply to this method")
     if opts.port_rank < 1:
         parser.error("port_rank must be positive")
     sys.argv[1:] = rest
-    name = f"expert_{opts.method}_{opts.variant}"
+    name = f"expert_{opts.method}_{opts.variant}_v2"
     args = base.args_parser(name)
     cfg = base.load_cfg(args, name)
-    cfg.alg = name
+    cfg.update(overrides)
+    if control:
+        cfg.control = opts.variant
     cfg.port_variant = opts.variant
     cfg.port_rank = opts.port_rank
     base.run_experiment(cfg, methods[opts.method])
