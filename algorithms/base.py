@@ -2122,7 +2122,7 @@ def FL_train(cfg, server, clients, dataset):
     best_acc = 0.0
     best_round = 0
     last_round = 0
-    for t in range(0, cfg.T + 1):
+    for t in range(cfg.T if getattr(cfg, "exact_rounds", False) else cfg.T + 1):
 
         # Select the clients participating in this round.
         selected_clients = np.asarray(server.select_clients(frac=cfg.frac), dtype=np.int64)
