@@ -64,7 +64,8 @@ class FedMoE:
         self.probe = copy.deepcopy(model).eval().requires_grad_(False)
 
         def router():
-            net = base.SwitchSmall8(cfg)
+            # Match both server routers to the client's input modality.
+            net = type(model)(cfg)
             net.head = nn.Linear(cfg.dim, cfg.routed)
             return net.to(cfg.device)
 

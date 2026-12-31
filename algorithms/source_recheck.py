@@ -178,8 +178,13 @@ def main():
     args = base.args_parser(configure=options)
     name = args.method + '_recheck'
     cfg = base.load_cfg(args, name)
-    if cfg.dataset not in ('trec6', 'subj') or min(cfg.E, cfg.bs, cfg.frac, cfg.T) <= 0:
-        raise ValueError('Expected TREC-6/SUBJ and positive E, bs, frac and T')
+    supported = ('trec6', 'subj')
+    if cfg.method == 'fed_moe':
+        supported += ('cifar10', 'cifar100', 'cinic10')
+    if cfg.dataset not in supported:
+        raise ValueError(f'{cfg.method} supports {supported}, got {cfg.dataset}')
+    if min(cfg.E, cfg.bs, cfg.frac, cfg.T) <= 0:
+        raise ValueError('Expected positive E, bs, frac and T')
     if not 0 < cfg.probe_size < cfg.public_size:
         raise ValueError('Probe and server training sets must be nonempty')
     base.set_seed(cfg.seed)
