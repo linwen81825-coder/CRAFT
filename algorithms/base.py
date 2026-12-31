@@ -66,22 +66,26 @@ DEFAULT_CONFIG = {
     "depth": 6,
     "num_heads": 4,
     "mlp_ratio": 4.0,
-    "num_experts": 4,
-    "top_k": 2,
+    "num_experts": 8,
+    "top_k": 1,
     "moe_layers": [1, 3, 5],  # 0-based，对应第 2/4/6 个 block
     "capacity_factor": 0.0,
     "token_dropping": False,
-    "aux_loss_coef": 0.0,
+    "aux_loss_coef": 0.01,
+    "max_length": 64,
+    "embedding_dim": 128,
+    "min_samples": 5,
+    "optimizer": "sgd",
 
     # ---- 客户端采样与数据划分 ----
     "m": 200,
     "frac": 20,
     "partition": "dir",  # iid 或 dir(dirichlet)
     "dir_alpha": 0.1,
-    "balance": 0,
+    "balance": False,
 
     # ---- 服务端聚合 ----
-    "server_lr": 0.1,
+    "server_lr": 1.0,
     "shared_server_lr": 1.0,
     "shared_step_policy": "legacy",  # preserve old FedAvg commands
     "expert_rho_mode": "sample_count",  # sample_count / activation_count / uniform / *_unnorm / sample_activation_count*
@@ -172,31 +176,28 @@ def load_cfg(arg, algorithm_name: str):
     if name not in DATASETS:
         raise ValueError(f"Unknown dataset {name}. Choose from {tuple(DATASETS)}")
     text = name in TEXT_LENGTHS
-    small = name in ("sst2", "sst5", "trec6", "emotion", "snips", "subj")
     paired = name in ("obqa", "wic", "boolq")
     model = "switch_transformer" if text else "switch_vit"
-    optimizer = str(overrides.get("optimizer", "adamw" if text else "sgd")).lower()
+    optimizer = str(overrides.get("optimizer", DEFAULT_CONFIG["optimizer"])).lower()
     if optimizer not in ("adamw", "sgd"):
         raise ValueError("optimizer must be adamw or sgd")
     preset = dict(model=model, data_protocol=f"{name}_official",
-                  min_samples=5 if small or paired else 20, lr=0.0003 if optimizer == "adamw" else 0.005,
+                  lr=0.0003 if optimizer == "adamw" else 0.005,
                   weight_decay=0.01 if optimizer == "adamw" else 0.0)
     if name != "cifar10":
         preset["shared_step_policy"] = "unified"
     if text:
         if overrides.get("text_arch", "small8") != "small8":
             raise ValueError("Only text_arch=small8 is supported")
-        preset.update(max_length=TEXT_LENGTHS[name], vocab_size=30522, text_arch="small8",
+        preset.update(vocab_size=30522, text_arch="small8",
                       num_experts=8, top_k=1, dropout=0.1, attention_dropout=0.1,
                       aux_loss_coef=0.01)
     elif "text_arch" in overrides:
         raise ValueError("text_arch only applies to text datasets")
-    if not paired:
-        preset.update(m=100 if small else 200, frac=10 if small else 20)
     if name in ("obqa", "boolq"):
         preset.update(server_eval_bs=64)
-    if overrides.get("aux_loss_coef", 0) and preset.get("text_arch") != "small8":
-        raise ValueError("Nonzero aux_loss_coef requires --text_arch small8")
+    if overrides.get("aux_loss_coef", 0) < 0:
+        raise ValueError("aux_loss_coef must be nonnegative")
     cfg = OmegaConf.merge(DEFAULT_CONFIG, preset, algorithm_defaults(algorithm_name), overrides)
     if text:
         if cfg.top_k != 1 or cfg.num_experts != 8 or cfg.num_heads < 1 or cfg.dim % cfg.num_heads:
@@ -209,8 +210,6 @@ def load_cfg(arg, algorithm_name: str):
         cfg.embedding_dim = cfg.get("embedding_dim", cfg.dim)
         if type(cfg.embedding_dim) is not int or cfg.embedding_dim <= 0:
             raise ValueError("embedding_dim must be a positive integer")
-    elif "embedding_dim" in overrides:
-        raise ValueError("embedding_dim only applies to text datasets")
     cfg.lr_schedule = str(cfg.lr_schedule).lower()
     if cfg.lr_schedule not in ("exp", "cosine"):
         raise ValueError("lr_schedule must be exp or cosine")
@@ -409,6 +408,7 @@ def args_parser(algorithm_name=None):
     args.add_argument("--E", type=int, help="number of epochs")
     args.add_argument("--T", type=int, help="number of training rounds")
     args.add_argument("--lr", type=float, help="initial local learning rate")
+    args.add_argument("--lr_decay", type=float)
     args.add_argument("--lr_schedule", type=str.lower, choices=("exp", "cosine"),
                       help="Local learning rate schedule by communication round (default: exp)")
     args.add_argument("--lr_min", type=float,
@@ -426,8 +426,8 @@ def args_parser(algorithm_name=None):
     args.add_argument("--dir_alpha", type=float, help="Dirichlet alpha for non-iid splits")
     args.add_argument("--balance", type=str2bool, help="balance dataset separation")
     args.add_argument("--text_arch", choices=["small8"], help="Text encoder (small8)")
-    args.add_argument("--aux_loss_coef", type=float, help="Switch-Small-8 balance coefficient")
-    args.add_argument("--embedding_dim", type=int, help="Text embedding width (defaults to dim)")
+    args.add_argument("--aux_loss_coef", type=float, help="Switch balance coefficient")
+    args.add_argument("--embedding_dim", type=int, help="Text embedding width (default 128)")
     args.add_argument("--dim", type=int, help="Switch ViT hidden width (default 128, previously 256)")
     args.add_argument("--model", type=str, help="name of the model")
     args.add_argument("--tag", type=str, help="tag for saving")
@@ -1363,7 +1363,7 @@ class Block(nn.Module):
         else:
             self.ffn = DenseFFN(dim, mlp_hidden)
 
-    def forward(self, x: torch.Tensor, padding_mask=None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, padding_mask=None, *, aux=None) -> torch.Tensor:
         h = self.norm1(x)
         if padding_mask is not None:
             attn_out, _ = self.attn(h, h, h, key_padding_mask=padding_mask, need_weights=False)
@@ -1379,12 +1379,13 @@ class Block(nn.Module):
 
         attn_out, _ = self.attn(h, h, h, need_weights=False)
         x = x + attn_out
-        x = x + self.ffn(self.norm2(x))
+        y = self.norm2(x)
+        x = x + (self.ffn(y, aux=aux) if isinstance(self.ffn, MoEFFN) else self.ffn(y))
         return x
 
 
 class SwitchViT(nn.Module):
-    """CIFAR Switch Transformer (ViT backbone with top-2 MoE blocks)."""
+    """CIFAR Switch Transformer (ViT backbone with sparse MoE blocks)."""
 
     def __init__(self, cfg) -> None:
         super().__init__()
@@ -1438,16 +1439,17 @@ class SwitchViT(nn.Module):
         nn.init.trunc_normal_(self.cls_token, std=0.02)
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, return_aux=False):
+        aux = [] if return_aux else None
         x = self.patch_embed(x)
         x = x.flatten(2).transpose(1, 2)  # [B, num_patches, dim]
         cls_tokens = self.cls_token.expand(x.shape[0], -1, -1)
         x = torch.cat((cls_tokens, x), dim=1)  # [B, num_patches + 1, dim]
         x = x + self.pos_embed
         for block in self.blocks:
-            x = block(x)
-        x = self.norm(x)
-        return self.head(x[:, 0])
+            x = block(x, aux=aux)
+        logits = self.head(self.norm(x)[:, 0])
+        return (logits, torch.stack(aux)) if return_aux else logits
 
     def moe_layers(self) -> List[MoEFFN]:
         """Return every MoE FFN module in layer order."""
@@ -1745,6 +1747,8 @@ class Clients:
         for client_i in selected_clients:
             model_i = copy.deepcopy(model_server).train()
             if policy is not None:
+                if hasattr(policy, "set_client_id"):
+                    policy.set_client_id(client_i)
                 policy.begin_client(model_i)
             if collect_activation:
                 enable_dispatch_counting(model_i, True)
@@ -1765,7 +1769,7 @@ class Clients:
             train_loss_sum = torch.zeros((), device=self.device)
             train_correct = torch.zeros((), device=self.device, dtype=torch.long)
             train_seen = 0
-            use_aux = isinstance(model_i, SwitchSmall8) and self.cfg.aux_loss_coef > 0
+            use_aux = isinstance(model_i, (SwitchSmall8, SwitchViT)) and self.cfg.aux_loss_coef > 0 and bool(model_i.moe_layers())
             layers = model_i.moe_layers() if use_aux else ()
             if use_aux:
                 aux_sum = torch.zeros(len(layers), device=self.device)
@@ -1794,6 +1798,8 @@ class Clients:
                         train_correct += (pred.argmax(dim=1) == labels).sum()
                         train_seen += batch_n
                     backward_local(loss, balance, layers)
+                    if policy is not None and hasattr(policy, "before_step"):
+                        policy.before_step(model_i)
                     optimizer.step()
             if collect_activation:
                 # Counts are per-round statistics: they are reported next to the
@@ -2088,7 +2094,7 @@ def FL_train(cfg, server, clients, dataset):
     best_acc = 0.0
     best_round = 0
     last_round = 0
-    for t in range(0, cfg.T + 1):
+    for t in range(1, cfg.T + 1):
 
         # Select the clients participating in this round.
         selected_clients = np.asarray(server.select_clients(frac=cfg.frac), dtype=np.int64)
@@ -3242,8 +3248,8 @@ class Server:
         """Initialize the server with the global model and aggregation policy."""
         self.cfg = cfg
         self.model = init_model(cfg)
-        self.state = self.model.state_dict()
         self.algorithm = algorithm_builder(cfg, self.model) if algorithm_builder else None
+        self.state = self.model.state_dict()
         if self.algorithm is not None and getattr(
             self.algorithm, "requires_activation_counts", False
         ):
